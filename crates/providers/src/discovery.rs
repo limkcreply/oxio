@@ -22,6 +22,7 @@ pub struct LocalEndpoint {
 pub async fn list_models(base_url: &str) -> Vec<String> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     let client = match reqwest::Client::builder()
+        .dns_resolver(crate::dns::shared())
         .timeout(Duration::from_millis(1500))
         .build()
     {
@@ -46,38 +47,103 @@ pub async fn list_models(base_url: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Best-effort probe of a model's context window from the provider's `/v1/models`.
-/// Local servers advertise it (vLLM `max_model_len`, others `context_length`); most
-/// closed cloud vendors do not, so this returns `None` there and the caller falls back
-/// to config or a default. Never model-specific - it only reads what the server reports.
-pub async fn model_max_context(base_url: &str, model: &str) -> Option<usize> {
+/// The keys a server may advertise a model's window under, in the order they are tried.
+const WINDOW_KEYS: [&str; 4] = [
+    "max_model_len",
+    "context_length",
+    "max_context_length",
+    "context_window",
+];
+
+/// Outcome of a context-window probe. An unknown window disables auto-compaction, so each
+/// way of failing stays distinct instead of collapsing into one silent "nothing found".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CtxProbe {
+    Found(usize),
+    /// Nothing listening, bad host or port, or slower than the deadline.
+    Unreachable,
+    Status(u16),
+    NoModelList,
+    /// Carries the ids the server does serve: the configured id also goes out on every
+    /// completions call, so a mismatch has to be visible rather than smoothed over.
+    NoSuchModel(Vec<String>),
+    NoWindowKey,
+}
+
+impl CtxProbe {
+    pub fn reason(&self) -> Option<String> {
+        match self {
+            CtxProbe::Found(_) => None,
+            CtxProbe::Unreachable => Some("endpoint did not answer within 1.5s".to_string()),
+            CtxProbe::Status(code) => Some(format!("endpoint answered HTTP {code}")),
+            CtxProbe::NoModelList => Some("endpoint returned no model list".to_string()),
+            CtxProbe::NoSuchModel(ids) if ids.is_empty() => {
+                Some("endpoint serves no models".to_string())
+            }
+            CtxProbe::NoSuchModel(ids) => Some(format!(
+                "endpoint serves {} - not the configured model",
+                ids.join(", ")
+            )),
+            CtxProbe::NoWindowKey => Some(format!(
+                "model advertises none of {}",
+                WINDOW_KEYS.join("/")
+            )),
+        }
+    }
+}
+
+/// Probe a model's context window from `/v1/models`, reporting why when it finds nothing.
+/// Local servers advertise it; most closed vendors do not. Matches the model by exact id.
+pub async fn probe_max_context(base_url: &str, model: &str) -> CtxProbe {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
+    let client = match reqwest::Client::builder()
+        .dns_resolver(crate::dns::shared())
         .timeout(Duration::from_millis(1500))
         .build()
-        .ok()?;
-    let resp = client.get(&url).send().await.ok()?;
+    {
+        Ok(c) => c,
+        Err(_) => return CtxProbe::Unreachable,
+    };
+    let resp = match client.get(&url).send().await {
+        Ok(r) => r,
+        Err(_) => return CtxProbe::Unreachable,
+    };
     if !resp.status().is_success() {
-        return None;
+        return CtxProbe::Status(resp.status().as_u16());
     }
-    let v: serde_json::Value = resp.json().await.ok()?;
-    let arr = v.get("data").and_then(|d| d.as_array())?;
+    let v: serde_json::Value = match resp.json().await {
+        Ok(v) => v,
+        Err(_) => return CtxProbe::NoModelList,
+    };
+    let Some(arr) = v.get("data").and_then(|d| d.as_array()) else {
+        return CtxProbe::NoModelList;
+    };
     let entry = arr
         .iter()
-        .find(|m| m.get("id").and_then(|x| x.as_str()) == Some(model))?;
-    for key in [
-        "max_model_len",
-        "context_length",
-        "max_context_length",
-        "context_window",
-    ] {
+        .find(|m| m.get("id").and_then(|x| x.as_str()) == Some(model));
+    let Some(entry) = entry else {
+        let served = arr
+            .iter()
+            .filter_map(|m| m.get("id").and_then(|x| x.as_str()).map(String::from))
+            .collect();
+        return CtxProbe::NoSuchModel(served);
+    };
+    for key in WINDOW_KEYS {
         if let Some(n) = entry.get(key).and_then(|x| x.as_u64()) {
             if n > 0 {
-                return Some(n as usize);
+                return CtxProbe::Found(n as usize);
             }
         }
     }
-    None
+    CtxProbe::NoWindowKey
+}
+
+/// The probed window, or `None` however it failed. Use `probe_max_context` for the reason.
+pub async fn model_max_context(base_url: &str, model: &str) -> Option<usize> {
+    match probe_max_context(base_url, model).await {
+        CtxProbe::Found(n) => Some(n),
+        _ => None,
+    }
 }
 
 /// The well-known local OpenAI-compatible servers oxio probes on first run.
@@ -115,3 +181,4 @@ pub async fn scan_local() -> Vec<LocalEndpoint> {
     }
     found
 }
+

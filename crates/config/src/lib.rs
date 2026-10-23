@@ -217,6 +217,12 @@ pub struct Defaults {
     /// code / fix bugs; writes still permission-gated) or `"read"` (read-only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_tools: Option<String>,
+    /// How many sub-agents `swarm` may run at once. The main agent holds a stream of
+    /// its own, so a box that serves N concurrent requests wants N-1 here. Unset is
+    /// deliberately low: the hardware behind a local endpoint is unknown, and
+    /// over-subscribing it queues every agent behind the others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_concurrency: Option<usize>,
     /// Auto-extract durable memory from a session on exit (off by default, like
     /// Gemini). Manual extraction is always available via `/remember`.
     #[serde(default)]
@@ -430,6 +436,7 @@ impl Config {
                 profile: "full".into(),
                 agent_provider: None,
                 agent_tools: None,
+                agent_concurrency: None,
                 vision_provider: None,
                 auto_memory: false,
                 approval: String::new(),

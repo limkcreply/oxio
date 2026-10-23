@@ -58,7 +58,7 @@ impl AnthropicAdapter {
             model: model.into(),
             api_key,
             sampling: Sampling::default(),
-            http: reqwest::Client::new(),
+            http: crate::dns::client(),
         }
     }
 

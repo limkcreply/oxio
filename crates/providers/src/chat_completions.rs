@@ -51,7 +51,7 @@ impl ChatCompletionsAdapter {
             model: model.into(),
             api_key,
             sampling: Sampling::default(),
-            http: reqwest::Client::new(),
+            http: crate::dns::client(),
         }
     }
 
@@ -127,7 +127,7 @@ impl Provider for ChatCompletionsAdapter {
         let resp = rb
             .send()
             .await
-            .map_err(|e| OxioError::Provider(e.to_string()))?;
+            .map_err(|e| OxioError::Provider(crate::dns::describe(&e, &self.endpoint())))?;
         if !resp.status().is_success() {
             let st = resp.status();
             let t = resp.text().await.unwrap_or_default();
@@ -155,7 +155,7 @@ impl Provider for ChatCompletionsAdapter {
             if let Some(k) = &api_key {
                 rb = rb.bearer_auth(k);
             }
-            let resp = rb.send().await.map_err(|e| OxioError::Provider(e.to_string()))?;
+            let resp = rb.send().await.map_err(|e| OxioError::Provider(crate::dns::describe(&e, &endpoint)))?;
             let status = resp.status();
             // On error, consume the body so the reason surfaces - a single-flight local
             // server (one model loaded at a time) returns its "busy / reloading" or
