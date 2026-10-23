@@ -234,6 +234,14 @@ pub enum StreamEvent {
         level: NoticeLevel,
         text: String,
     },
+    /// A notice from a named sub-agent. Separate from `Notice` so the identity is a field
+    /// the UI can group on: several agents run at once, and a prefix folded into the text
+    /// leaves nothing to collapse, order, or attribute them by.
+    AgentActivity {
+        agent: String,
+        level: NoticeLevel,
+        text: String,
+    },
 }
 
 /// Severity/kind of a [`StreamEvent::Notice`], so the UI can style it.
