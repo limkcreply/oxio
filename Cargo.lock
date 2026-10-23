@@ -159,7 +159,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "auth"
-version = "0.1.5"
+version = "0.1.5-mobile-bridge"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -209,6 +209,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a8894febbff9f758034a5b8e12d87918f56dfc64a8e1fe757d65e29041538d93"
 dependencies = [
  "generic-array",
+]
+
+[[package]]
+name = "bridge"
+version = "0.1.5-mobile-bridge"
+dependencies = [
+ "async-trait",
+ "oxio-core",
+ "safety",
+ "serde",
+ "serde_json",
+ "session",
+ "tokio",
 ]
 
 [[package]]
@@ -415,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "config"
-version = "0.1.5"
+version = "0.1.5-mobile-bridge"
 dependencies = [
  "anyhow",
  "dirs",
@@ -425,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "context"
-version = "0.1.5"
+version = "0.1.5-mobile-bridge"
 dependencies = [
  "async-trait",
  "oxio-core",
@@ -1352,7 +1365,7 @@ checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
 
 [[package]]
 name = "lsp"
-version = "0.1.5"
+version = "0.1.5-mobile-bridge"
 dependencies = [
  "async-trait",
  "oxio-core",
@@ -1362,7 +1375,7 @@ dependencies = [
 
 [[package]]
 name = "mcp"
-version = "0.1.5"
+version = "0.1.5-mobile-bridge"
 dependencies = [
  "async-trait",
  "http",
@@ -1401,7 +1414,7 @@ dependencies = [
 
 [[package]]
 name = "memory"
-version = "0.1.5"
+version = "0.1.5-mobile-bridge"
 dependencies = [
  "async-trait",
  "dirs",
@@ -1515,9 +1528,10 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "oxio"
-version = "0.1.5"
+version = "0.1.5-mobile-bridge"
 dependencies = [
  "anyhow",
+ "bridge",
  "clap",
  "config",
  "oxio-core",
@@ -1529,7 +1543,7 @@ dependencies = [
 
 [[package]]
 name = "oxio-core"
-version = "0.1.5"
+version = "0.1.5-mobile-bridge"
 dependencies = [
  "async-trait",
  "futures",
@@ -1659,7 +1673,7 @@ dependencies = [
 
 [[package]]
 name = "providers"
-version = "0.1.5"
+version = "0.1.5-mobile-bridge"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2138,7 +2152,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "safety"
-version = "0.1.5"
+version = "0.1.5-mobile-bridge"
 dependencies = [
  "async-trait",
  "oxio-core",
@@ -2275,7 +2289,7 @@ dependencies = [
 
 [[package]]
 name = "session"
-version = "0.1.5"
+version = "0.1.5-mobile-bridge"
 dependencies = [
  "async-trait",
  "oxio-core",
@@ -2555,6 +2569,7 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
+ "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
@@ -2650,7 +2665,7 @@ checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
 
 [[package]]
 name = "tools"
-version = "0.1.5"
+version = "0.1.5-mobile-bridge"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2780,7 +2795,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "ui"
-version = "0.1.5"
+version = "0.1.5-mobile-bridge"
 dependencies = [
  "anyhow",
  "async-trait",
