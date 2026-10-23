@@ -1,0 +1,18 @@
+[package]
+name = "bridge"
+description = "Local HTTP/SSE listener so a paired client on the same machine (later: the same LAN) can drive a session and answer approval prompts. Hand-rolled on tokio: four endpoints and an event stream do not justify a web framework."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+oxio-core = { path = "../oxio-core" }
+session = { path = "../session" }
+safety = { path = "../safety" }
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "sync", "time", "macros", "rt-multi-thread"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }
