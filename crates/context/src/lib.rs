@@ -7,6 +7,7 @@
 //!   growth, to retain the most live context.
 //! - A circuit breaker stops after repeated failures, guarding against runaway compaction.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -93,14 +94,20 @@ pub fn shed_tool_outputs(messages: &mut [Message], keep_recent: usize) -> usize 
     collapsed
 }
 
+/// A configured value is floored at 4096; unknown stays 0, which disables the trigger.
+fn clamp_window(w: Option<usize>) -> usize {
+    w.map(|w| w.max(4096)).unwrap_or(0)
+}
+
 /// Layered compactor mounted as a `PreModel` transformer.
 pub struct Compactor {
     provider: Arc<dyn Provider>,
     model: String,
-    /// `None` = the model's window is unknown (not configured, not advertised by the
+    /// The model's window, or 0 when unknown (not configured, not advertised by the
     /// endpoint). We do NOT invent a number: auto-compaction is disabled and the UI shows
-    /// the window as unset rather than a misleading default.
-    context_window: Option<usize>,
+    /// the window as unset rather than a misleading default. Atomic because switching
+    /// model mid-session has to re-point the ceiling, and the transformer holds `&self`.
+    context_window: AtomicUsize,
     keep_recent: usize,
     failures: Mutex<usize>,
 }
@@ -114,7 +121,7 @@ impl Compactor {
         Compactor {
             provider,
             model: model.into(),
-            context_window: context_window.map(|w| w.max(4096)),
+            context_window: AtomicUsize::new(clamp_window(context_window)),
             keep_recent: 6,
             failures: Mutex::new(0),
         }
@@ -122,13 +129,22 @@ impl Compactor {
 
     /// The 90% auto-compaction trigger, or `None` when the window is unknown (never fire).
     fn soft_limit(&self) -> Option<usize> {
-        self.context_window.map(|w| w * 9 / 10)
+        self.context_window().map(|w| w * 9 / 10)
     }
 
     /// The model's context window, so the UI can show ctx-used against budget.
     /// `None` when unknown - the UI shows "unset" instead of a fabricated ceiling.
     pub fn context_window(&self) -> Option<usize> {
+        match self.context_window.load(Ordering::Relaxed) {
+            0 => None,
+            w => Some(w),
+        }
+    }
+
+    /// The trigger follows the model that is live, not the one the session booted on.
+    pub fn set_context_window(&self, context_window: Option<usize>) {
         self.context_window
+            .store(clamp_window(context_window), Ordering::Relaxed);
     }
 
     /// Manual compaction: shed old tool outputs, then summarize, returning the
@@ -306,6 +322,14 @@ mod tests {
     }
 
     #[test]
+    fn clamp_window_floors_a_configured_value_and_keeps_unknown_at_zero() {
+        assert_eq!(clamp_window(None), 0);
+        assert_eq!(clamp_window(Some(0)), 4096);
+        assert_eq!(clamp_window(Some(1000)), 4096);
+        assert_eq!(clamp_window(Some(262144)), 262144);
+    }
+
+    #[test]
     fn estimate_tokens_counts_text_and_calls() {
         let msgs = vec![user(&"x".repeat(400))]; // 400 chars ≈ 100 tokens
         assert_eq!(estimate_tokens(&msgs), 100);
@@ -346,6 +370,26 @@ mod tests {
                 stop_reason: StopReason::EndTurn,
             })
         }
+    }
+
+    #[test]
+    fn switching_model_repoints_the_ceiling_and_can_clear_it() {
+        let provider = Arc::new(StubSummarizer {
+            calls: AtomicUsize::new(0),
+        });
+        let c = Compactor::new(provider, "m", Some(8192));
+        assert_eq!(c.context_window(), Some(8192));
+        assert_eq!(c.soft_limit(), Some(7372));
+
+        // Switched onto a 256k model: the trigger has to follow, or it fires far too early.
+        c.set_context_window(Some(262144));
+        assert_eq!(c.context_window(), Some(262144));
+        assert_eq!(c.soft_limit(), Some(235929));
+
+        // A model whose window nothing knows must not fire at all.
+        c.set_context_window(None);
+        assert_eq!(c.context_window(), None);
+        assert_eq!(c.soft_limit(), None);
     }
 
     #[tokio::test]

@@ -50,6 +50,9 @@ async fn main() {
                     Ok(StreamEvent::Done { usage, .. }) => println!("  [done, usage {usage:?}]"),
                     Ok(StreamEvent::ToolCallDelta { name, .. }) => print!("<tool:{name}>"),
                     Ok(StreamEvent::Notice { text, .. }) => print!("\x1b[2m{text}\x1b[0m"),
+                    Ok(StreamEvent::AgentActivity { agent, text, .. }) => {
+                        print!("\x1b[2m[{agent}] {text}\x1b[0m")
+                    }
                     Err(e) => {
                         eprintln!("stream() ERROR: {e}");
                         std::process::exit(1);

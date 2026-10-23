@@ -6,6 +6,7 @@ mod anthropic;
 mod chain;
 mod chat_completions;
 mod discovery;
+mod dns;
 mod responses;
 mod swap;
 mod thinking;
@@ -15,7 +16,8 @@ pub use anthropic::AnthropicAdapter;
 pub use chain::ChainProvider;
 pub use chat_completions::{ChatCompletionsAdapter, Sampling};
 pub use discovery::{
-    list_models, model_max_context, scan_local, LocalEndpoint, KNOWN_LOCAL_ENDPOINTS,
+    list_models, model_max_context, probe_max_context, scan_local, CtxProbe, LocalEndpoint,
+    KNOWN_LOCAL_ENDPOINTS,
 };
 pub use responses::ResponsesAdapter;
 pub use swap::SwappableProvider;
