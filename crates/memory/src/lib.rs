@@ -150,9 +150,13 @@ mod tests {
     #[tokio::test]
     async fn injector_reads_store_and_appends_roundtrip() {
         let dir = std::env::temp_dir().join(format!("oxio_mem_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("memory.jsonl");
         std::env::set_var("OXIO_MEMORY_FILE", &file);
+        // The injector reads BOTH stores, so the global one needs redirecting too or this
+        // picks up the developer's own memories - green on a clean machine, red on a used one.
+        std::env::set_var("OXIO_GLOBAL_MEMORY_FILE", dir.join("global.jsonl"));
 
         // Empty store → no injection.
         let mut empty = state(vec![Message::text(Role::User, "hi")]);
@@ -189,6 +193,7 @@ mod tests {
         assert_eq!(load_memories(), vec!["merged: rust + cdk".to_string()]);
 
         std::env::remove_var("OXIO_MEMORY_FILE");
+        std::env::remove_var("OXIO_GLOBAL_MEMORY_FILE");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
