@@ -24,4 +24,5 @@ toml.workspace = true
 config = { path = "../config" }
 ui = { path = "../ui" }
 session = { path = "../session" }  # `oxio session list/rm` manages saved transcripts
+bridge = { path = "../bridge" }  # `oxio bridge` serves sessions + approvals to a paired app
 oxio-core = { path = "../oxio-core" }

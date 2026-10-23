@@ -52,6 +52,22 @@ enum Cmd {
     },
     /// Set the primary provider's model
     Model { model: String },
+    /// Serve this machine's sessions and approval prompts to a paired companion
+    /// app on the same network. Prints a one-time pairing code.
+    Bridge {
+        /// Address to bind. Default reaches other devices on your network; use
+        /// 127.0.0.1 to keep it to this machine only.
+        #[arg(long, default_value = "0.0.0.0:7676")]
+        bind: String,
+        /// Forget every paired device and print a fresh pairing code.
+        #[arg(long)]
+        repair: bool,
+        /// Pin a permanent pairing code instead of generating one per start.
+        /// Developer convenience: it survives restarts and is reusable, so a
+        /// rebuild never forces a re-pair. Only sensible on a trusted network.
+        #[arg(long)]
+        code: Option<String>,
+    },
     /// OAuth sign-in to a configured MCP server (`[mcp.<name>]` with `auth = "oauth"`);
     /// opens the browser, then stores the token for future connects.
     Login {
@@ -215,6 +231,106 @@ async fn main() -> anyhow::Result<()> {
                 println!("active profile = {name}");
             }
         },
+        Some(Cmd::Bridge { bind, repair, code }) => {
+            let addr: std::net::SocketAddr = bind
+                .parse()
+                .map_err(|_| anyhow::anyhow!("--bind must be host:port, got '{bind}'"))?;
+            // Flag wins; the env var is the way to make it permanent in a shell
+            // profile without retyping it on every start.
+            let dev_code = code.clone().or_else(|| {
+                std::env::var("OXIO_BRIDGE_CODE")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            });
+            if let Some(c) = &dev_code {
+                // Make the pinned code visible to the pairing path so it is not
+                // consumed on first use.
+                std::env::set_var("OXIO_BRIDGE_CODE", c);
+            }
+            let b = bridge::Bridge::new();
+            if repair {
+                b.revoke_all();
+                println!("\n  forgot every paired device.");
+            }
+            // Pin AFTER any revoke: revoke_all mints a fresh random code, which
+            // would otherwise silently override the one the user pinned.
+            if let Some(c) = &dev_code {
+                b.pin_code(c.clone());
+            }
+
+            // The turn runner. Approvals route to the connected device, so a
+            // tool call raised by a prompt sent from the phone is answered on
+            // the phone, not on a terminal nobody is watching.
+            let bb = b.clone();
+            let cfg_for_runner = cfg.clone();
+            b.set_runner(std::sync::Arc::new(move |sid: String, prompt: String| {
+                let bb = bb.clone();
+                let cfg = cfg_for_runner.clone();
+                Box::pin(async move {
+                    let Some(info) = session::list_sessions()
+                        .into_iter()
+                        .find(|s| s.meta.as_ref().is_some_and(|m| m.id == sid))
+                    else {
+                        return Err(format!("no session '{sid}' on this machine"));
+                    };
+                    let approver = std::sync::Arc::new(bridge::BridgeApprover::new(bb.clone()));
+                    // Publish every event to connected clients so tool calls
+                    // appear on the phone as they are dispatched, not only once
+                    // the turn finishes.
+                    let sink = bridge::BridgeSink::new(oxio_core::NullSink, bb);
+                    ui::run_turn_in_session(&cfg, &info.path, approver, &sink, &prompt)
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+            }));
+            // The code is the whole security boundary for a LAN bind, so it is
+            // printed loudly and never logged anywhere else.
+            // Advertise over Bonjour so a client finds this machine by NAME.
+            // A DHCP lease moves the address without warning, and an app holding
+            // a typed-in IP then reports "nothing listening" when the listener is
+            // perfectly healthy. `dns-sd` ships with macOS, so this costs no
+            // dependency; the child dies with the process.
+            let _advert = std::process::Command::new("dns-sd")
+                .args([
+                    "-R",
+                    "oxio",
+                    "_oxio._tcp",
+                    "local",
+                    &addr.port().to_string(),
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok();
+
+            match b.pairing_code() {
+                Some(c) => {
+                    println!("\n  pairing code:  {c}");
+                    println!("  address:       {}:{}", lan_ip(), addr.port());
+                    if _advert.is_some() {
+                        println!("  bonjour:       oxio._oxio._tcp.local (address-proof)");
+                    }
+                    if dev_code.is_some() {
+                        println!("\n  DEVELOPER MODE: this code is pinned and reusable.");
+                        println!("  It survives restarts, so a rebuild never forces a re-pair.");
+                        println!("  Only use it on a network you trust.\n");
+                    } else {
+                        println!("\n  Enter the code once in the app. It works exactly once.");
+                        println!("  Everything but pairing needs the token it returns.\n");
+                    }
+                }
+                // Already paired: say so, or a user staring at a codeless screen
+                // assumes the listener failed to start.
+                None => {
+                    println!("\n  address:       {addr}");
+                    println!("  already paired - no code needed.");
+                    println!(
+                        "  Run `oxio bridge --repair` to forget devices and get a new code.\n"
+                    );
+                }
+            }
+            b.serve(addr).await?;
+        }
         Some(Cmd::Login { vendor }) => ui::mcp_login(&cfg, &vendor).await?,
         Some(Cmd::Update) => {
             // Delegate to the cargo-dist self-updater installed alongside oxio.
@@ -262,6 +378,24 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// This machine's current LAN address, for the banner. Printing the bind address
+/// (`0.0.0.0`) is useless to someone typing it into a phone, and a remembered IP
+/// goes stale the moment DHCP renews.
+fn lan_ip() -> String {
+    for iface in ["en0", "en1"] {
+        if let Ok(out) = std::process::Command::new("ipconfig")
+            .args(["getifaddr", iface])
+            .output()
+        {
+            let ip = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !ip.is_empty() {
+                return ip;
+            }
+        }
+    }
+    "127.0.0.1".into()
 }
 
 /// Load `.env` into the process environment without overwriting variables already set.
