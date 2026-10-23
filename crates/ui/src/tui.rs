@@ -515,6 +515,8 @@ enum ConnectAction {
     /// so the user confirms a real model and the session reloads onto it - no typed guessing.
     /// If the endpoint is unreachable, say so (endpoint stays saved; pick a model later).
     ProbePick(String),
+    /// Point the live compaction ceiling at a window the user just set.
+    SetCtx(usize),
 }
 
 /// Build the in-session connect picker: every model on every CONFIGURED endpoint (probed
@@ -710,8 +712,7 @@ fn connect_cmd(rest: &str, current: &str) -> (Vec<String>, ConnectAction) {
             }
         }
         // Set the ACTIVE MODEL's context window (context belongs to the model, not the
-        // machine - `[models.<id>]`). Applies next launch: the compactor's ceiling is
-        // fixed when the kernel builds.
+        // machine - `[models.<id>]`). Applies to the running session as well as being saved.
         Some("ctx") => {
             let arg = parts.next();
             let model = cfg.providers.get(current).and_then(|pc| pc.model.clone()).unwrap_or_default();
@@ -724,8 +725,8 @@ fn connect_cmd(rest: &str, current: &str) -> (Vec<String>, ConnectAction) {
                         cfg.models.entry(model.clone()).or_default().context_window = Some(tokens);
                         match config::save(&cfg) {
                             Ok(()) => (
-                                vec![format!("model '{model}' context_window = {tokens} (applies next launch - restart to use it)")],
-                                ConnectAction::None,
+                                vec![format!("model '{model}' context_window = {tokens}")],
+                                ConnectAction::SetCtx(tokens),
                             ),
                             Err(e) => (vec![format!("connect: save failed: {e}")], ConnectAction::None),
                         }
@@ -738,7 +739,7 @@ fn connect_cmd(rest: &str, current: &str) -> (Vec<String>, ConnectAction) {
                         .get(&model)
                         .and_then(|m| m.context_window)
                         .map(|c| c.to_string())
-                        .unwrap_or_else(|| "unset (default 32768)".into());
+                        .unwrap_or_else(|| "unset - auto-compaction off".into());
                     (vec![format!("model '{model}' context_window = {cur} · /model ctx <tokens>")], ConnectAction::None)
                 }
             }
@@ -761,7 +762,10 @@ fn connect_cmd(rest: &str, current: &str) -> (Vec<String>, ConnectAction) {
                     };
                     let has_model = model.is_some();
                     cfg.providers.insert(name.to_string(), pc);
-                    if cfg.defaults.primary.is_empty() {
+                    // An add that activates has to repoint `primary` too: the chain is rebuilt
+                    // from config, so leaving it would report a switch while every request still
+                    // went to the previous endpoint.
+                    if has_model || cfg.defaults.primary.is_empty() {
                         cfg.defaults.primary = name.to_string();
                     }
                     match config::save(&cfg) {
@@ -889,6 +893,55 @@ fn user_hl() -> Style {
 /// An in-session arrow-key connect picker - the `/model` equivalent of onboarding's
 /// scrolling list. Rendered as a bordered panel over the composer; ↑/↓ scroll a fixed
 /// window (long lists don't flood), Enter connects live, Esc cancels.
+/// How many recent action lines each agent pane keeps. Enough to see what an agent is
+/// doing, few enough that several panes fit on screen at once.
+const AGENT_PANE_LINES: usize = 3;
+
+/// Always offered beneath whatever the model suggested. The model's options are its guess
+/// at the answer space and often miss, so answering in your own words is a listed choice.
+/// Added here rather than by the model: it is a guarantee of the UI, not of the prompt,
+/// so it cannot be forgotten or spent as one of the model's own suggestions.
+const OTHER_OPTION: &str = "Other (type my own answer)";
+
+/// One sub-agent's live pane: what it is doing now, and whether it has finished.
+struct AgentPane {
+    name: String,
+    task: String,
+    /// Tokens and elapsed once it finishes, or the failure. Belongs in the header, not
+    /// the action list, where it would cost a slot that shows live work.
+    outcome: String,
+    recent: std::collections::VecDeque<String>,
+    done: bool,
+}
+
+/// An action worth a pane slot: a tool dispatch or its result. Tool OUTPUT (the `⎿`
+/// continuation lines) is the bulk of a sub-agent's stream and says nothing about what
+/// the agent is doing, so it would fill the ring and push the actions out.
+fn is_agent_action(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with('\u{2192}') || t.starts_with('\u{2713}') || t.starts_with('\u{2717}')
+}
+
+impl AgentPane {
+    fn note(&mut self, text: &str) {
+        if let Some(rest) = text.strip_prefix("started") {
+            self.task = rest.trim_start_matches([':', ' ']).to_string();
+            return;
+        }
+        if text.starts_with("done") || text.starts_with("failed") {
+            self.done = true;
+            self.outcome = text.trim().to_string();
+            return;
+        }
+        for line in text.split('\n').filter(|l| is_agent_action(l)) {
+            if self.recent.len() == AGENT_PANE_LINES {
+                self.recent.pop_front();
+            }
+            self.recent.push_back(line.trim_end().to_string());
+        }
+    }
+}
+
 struct PendingPick {
     title: String,
     rows: Vec<String>, // display lines, parallel to `targets`
@@ -924,12 +977,17 @@ struct App {
     // pending write-approval: the reply channel + a human summary of the request
     pending: Option<oneshot::Sender<Decision>>,
     pending_summary: String,
-    // pending ask_user_question: the reply channel the next composer submit answers (Esc
-    // = no answer). The question + options are pushed to scrollback on receipt; ↑/↓ cycle
-    // the options into the composer (Enter accepts, or type free-text for "Other").
+    // pending ask_user_question: the reply channel that answers it (Esc = no answer). With
+    // options, `pending_ask_sel` is Some and they render as a list over the composer; Tab or
+    // any typed character drops the highlight and hands the composer back for free text.
     pending_ask: Option<oneshot::Sender<Option<String>>>,
     pending_ask_options: Vec<String>,
     pending_ask_sel: Option<usize>,
+    // when the question went up, so the turn's elapsed clock can skip the time spent waiting
+    ask_started: Option<Instant>,
+    // live sub-agents, keyed by name in start order: the last few actions each, so N agents
+    // read as N panes instead of one interleaved stream. Cleared when the turn settles.
+    agents: Vec<AgentPane>,
     // in-session connect picker (`/model` with no args): arrow-select an endpoint+model
     // to switch to live. Rendered as a panel over the composer; None = not picking.
     pending_pick: Option<PendingPick>,
@@ -1134,6 +1192,8 @@ pub async fn run_tui(
         pending_ask: None,
         pending_ask_options: Vec::new(),
         pending_ask_sel: None,
+        ask_started: None,
+        agents: Vec::new(),
         pending_pick: None,
         pending_summary: String::new(),
         pending_images: Vec::new(),
@@ -1578,7 +1638,13 @@ async fn event_loop(
                             piece.push_str(&" ".repeat(width - len));
                         }
                     }
-                    wrapped.push(Line::styled(piece, r.style));
+                    // A padded row is the user-prompt bar: its background has to
+                    // span the full width, so it stays one span.
+                    if pad {
+                        wrapped.push(Line::styled(piece, r.style));
+                    } else {
+                        wrapped.push(Line::from(md_spans(&piece, r.style)));
+                    }
                 }
             }
             app.rows.clear();
@@ -1602,7 +1668,8 @@ async fn event_loop(
             None => composer_visual_rows(&app.input, content_w),
         };
         let want_h = (visual_rows as u16)
-            .saturating_add(4)
+            .saturating_add(6)
+            .saturating_add(agent_panel_rows(&app.agents))
             .clamp(5, rows.saturating_sub(1).max(5));
         if want_h != vp_h {
             let old_top = term.get_frame().area().top();
@@ -1694,6 +1761,15 @@ async fn event_loop(
                         }
                         continue;
                     }
+                    // An option list is up and the user types: that is a free-text answer, so
+                    // drop the highlight and let the character land in the composer below.
+                    if app.pending_ask.is_some()
+                        && app.pending_ask_sel.is_some()
+                        && matches!(k.code, KeyCode::Char(_))
+                        && !k.modifiers.contains(KeyModifiers::CONTROL)
+                    {
+                        app.pending_ask_sel = None;
+                    }
                     match (k.code, k.modifiers) {
                         // Connect picker up: navigation keys act, Enter connects, Esc cancels,
                         // everything else is swallowed so stray keys don't leak into the composer.
@@ -1716,7 +1792,9 @@ async fn event_loop(
                                     } else if let Some(pc) = cfg.providers.get_mut(&name) {
                                         pc.model = Some(model.clone());
                                     }
-                                    if cfg.defaults.primary.is_empty() { cfg.defaults.primary = name.clone(); }
+                                    // Picking a row IS the switch, so `primary` moves with it -
+                                    // the chain is rebuilt from config, not from the selection.
+                                    cfg.defaults.primary = name.clone();
                                     let _ = config::save(&cfg);
                                 }
                                 match crate::resolve_chain_reload().await {
@@ -1724,7 +1802,16 @@ async fn event_loop(
                                         ctl.provider.set(chain);
                                         app.provider = name.clone();
                                         app.model = model.clone();
-                                        app.push(format!("connected → {name} · {model}"), App::dim());
+                                        resync_ctx_window(app, compactor).await;
+                                        let reachable = !providers::list_models(&base_url).await.is_empty();
+                                        if reachable {
+                                            app.push(format!("connected → {name} · {model}"), App::dim());
+                                        } else {
+                                            app.push(
+                                                format!("set → {name} · {model} (endpoint {base_url} is not answering)"),
+                                                App::dim(),
+                                            );
+                                        }
                                     }
                                     Err(e) => app.push(
                                         format!("connect: cannot connect to '{name}': {e} (config saved; restart to apply)"),
@@ -1742,6 +1829,10 @@ async fn event_loop(
                         (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
                             if let Some(c) = &cancel { c.cancel(); } else { app.quit = true; }
                         }
+                        // Tab leaves an option list for the composer, to answer in your own words.
+                        (KeyCode::Tab, _) if app.pending_ask.is_some() && app.pending_ask_sel.is_some() => {
+                            app.pending_ask_sel = None;
+                        }
                         // Tab accepts the ghost next-prompt suggestion into the composer.
                         (KeyCode::Tab, _) if app.ghost.is_some() && app.input.is_empty() => {
                             app.input = app.ghost.take().unwrap_or_default();
@@ -1754,6 +1845,7 @@ async fn event_loop(
                                 let _ = r.send(None);
                                 app.pending_ask_options.clear();
                                 app.pending_ask_sel = None;
+                                resume_after_ask(app);
                                 app.push("  (question dismissed)".to_string(), App::dim());
                             } else if app.ghost.is_some() {
                                 // A pending ghost? Esc dismisses it first (not the turn).
@@ -1790,6 +1882,35 @@ async fn event_loop(
                                 c.cancel();
                             }
                         }
+                        // An option is highlighted: Enter answers with it, whatever the composer
+                        // holds, so a half-typed draft never overrides the picked row.
+                        (KeyCode::Enter, _)
+                            if app.pending_ask.is_some() && app.pending_ask_sel.is_some() =>
+                        {
+                            let sel = app.pending_ask_sel.take().unwrap_or(0);
+                            let answer = app.pending_ask_options.get(sel).cloned();
+                            // "Other" is not an answer, it is the way to write one: hand the
+                            // composer back with the question still pending.
+                            if answer.as_deref() == Some(OTHER_OPTION) {
+                                app.push("  ↳ answering in your own words".to_string(), App::dim());
+                                continue;
+                            }
+                            let reply = app.pending_ask.take();
+                            app.pending_ask_options.clear();
+                            resume_after_ask(app);
+                            if let Some(r) = reply {
+                                match answer {
+                                    Some(a) => {
+                                        app.push(format!("  ↳ {a}"), App::dim());
+                                        let _ = r.send(Some(a));
+                                    }
+                                    None => {
+                                        let _ = r.send(None);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         (KeyCode::Enter, KeyModifiers::ALT) => {
                             app.input.insert(app.cursor, '\n'); // multiline: Alt+Enter = newline
                             app.cursor += 1;
@@ -1804,6 +1925,7 @@ async fn event_loop(
                                 app.hist_idx = None;
                                 app.pending_ask_options.clear();
                                 app.pending_ask_sel = None;
+                                resume_after_ask(app);
                                 if text.is_empty() {
                                     let _ = r.send(None);
                                 } else {
@@ -1926,6 +2048,10 @@ async fn event_loop(
                                         // correct against the swapped machine/model immediately.)
                                         match action {
                                             ConnectAction::None => {}
+                                            ConnectAction::SetCtx(tokens) => {
+                                                compactor.set_context_window(Some(tokens));
+                                                app.ctx_window = compactor.context_window();
+                                            }
                                             ConnectAction::ListModels(url) => {
                                                 app.push(format!("probing {url} …"), App::dim());
                                                 let models = providers::list_models(&url).await;
@@ -2009,6 +2135,7 @@ async fn event_loop(
                                                         if let Some(pc) = cfg2.providers.get(&name) {
                                                             app.model = pc.model.clone().unwrap_or_default();
                                                         }
+                                                        resync_ctx_window(app, compactor).await;
                                                         if app.model.is_empty() {
                                                             app.push(
                                                                 format!("switched machine → {name} · NO MODEL (endpoint served none; set one with /model <model>)"),
@@ -2029,6 +2156,7 @@ async fn event_loop(
                                                     Ok((chain, _cfg2)) => {
                                                         ctl.provider.set(chain);
                                                         app.model = id.clone();
+                                                        resync_ctx_window(app, compactor).await;
                                                         app.push(format!("switched model → {id} (on {})", app.provider), App::dim());
                                                     }
                                                     Err(e) => app.push(
@@ -2229,21 +2357,23 @@ async fn event_loop(
                             sink_rx = rx;
                             cancel = Some(tok);
                         }
-                        // Answering an ask_user_question with options: ↑/↓ cycle the choices
-                        // into the composer (Enter accepts, or type free-text for "Other").
+                        // ↑/↓ move the highlight only: the choice stays out of the composer,
+                        // which belongs to a typed answer. Either key re-enters the list.
                         (KeyCode::Up, _) if app.pending_ask.is_some() && !app.pending_ask_options.is_empty() => {
                             let n = app.pending_ask_options.len();
-                            let sel = match app.pending_ask_sel { None => n - 1, Some(0) => 0, Some(i) => i - 1 };
-                            app.pending_ask_sel = Some(sel);
-                            app.input = app.pending_ask_options[sel].clone();
-                            app.cursor = app.input.chars().count();
+                            app.pending_ask_sel = Some(match app.pending_ask_sel {
+                                None => n - 1,
+                                Some(0) => 0,
+                                Some(i) => i - 1,
+                            });
                         }
                         (KeyCode::Down, _) if app.pending_ask.is_some() && !app.pending_ask_options.is_empty() => {
                             let n = app.pending_ask_options.len();
-                            let sel = match app.pending_ask_sel { None => 0, Some(i) if i + 1 < n => i + 1, Some(i) => i };
-                            app.pending_ask_sel = Some(sel);
-                            app.input = app.pending_ask_options[sel].clone();
-                            app.cursor = app.input.chars().count();
+                            app.pending_ask_sel = Some(match app.pending_ask_sel {
+                                None => 0,
+                                Some(i) if i + 1 < n => i + 1,
+                                Some(i) => i,
+                            });
                         }
                         (KeyCode::Up, _) if app.input.is_empty() && !app.queued.is_empty() => {
                             // Recall the last latched (queued) message into the composer to
@@ -2361,6 +2491,28 @@ async fn event_loop(
                             app.push(line.to_string(), style);
                         }
                     }
+                    StreamEvent::AgentActivity { agent, text, .. } => {
+                        if text.starts_with('\u{2192}') {
+                            app.tool_calls += 1;
+                        }
+                        match app.agents.iter_mut().find(|p| p.name == agent) {
+                            Some(pane) => pane.note(&text),
+                            None => {
+                                let mut pane = AgentPane {
+                                    name: agent,
+                                    task: String::new(),
+                                    outcome: String::new(),
+                                    recent: std::collections::VecDeque::new(),
+                                    done: false,
+                                };
+                                pane.note(&text);
+                                app.agents.push(pane);
+                                // By name, so the panes read #1, #2, #3 rather than in
+                                // whichever order the agents happened to emit first.
+                                app.agents.sort_by(|a, b| a.name.cmp(&b.name));
+                            }
+                        }
+                    }
                     StreamEvent::Done { usage, .. } => {
                         // A model STEP finished: bank usage and commit the streamed text
                         // to the transcript, but keep `working` LIT - the turn may still
@@ -2377,6 +2529,7 @@ async fn event_loop(
                 // trailing text, stop the indicator, refresh status, idle the tab, bell.
                 app.commit_stream();
                 app.working = None;
+                app.agents.clear();
                 app.out_chars = 0;
                 cancel = None;
                 app.ctx_used = context::estimate_tokens(&session.snapshot());
@@ -2444,18 +2597,23 @@ async fn event_loop(
                 app.pending_summary = req.summary;
             }
             // ask_user_question: the tool routes its question here (never a blocking stdin
-            // read). Show the question + any options; the next composer submit answers it.
+            // read). The question goes to scrollback; options take over the composer as a
+            // highlighted list, so the first row is already armed for Enter.
             Some(req) = ask_rx.recv() => {
                 app.push(String::new(), Style::default());
                 app.push(format!("  ? {}", req.question), Style::default().add_modifier(Modifier::BOLD));
-                for (i, o) in req.options.iter().enumerate() {
-                    app.push(format!("    {}. {o}", i + 1), App::dim());
+                if req.options.is_empty() {
+                    app.push("  type your answer and press Enter · Esc to skip".to_string(), App::dim());
+                    app.pending_ask_sel = None;
+                } else {
+                    app.pending_ask_sel = Some(0);
                 }
-                let nav = if req.options.is_empty() { "" } else { "↑/↓ pick · " };
-                app.push(format!("  {nav}type your answer and press Enter · Esc to skip"), App::dim());
                 app.pending_ask = Some(req.resp);
                 app.pending_ask_options = req.options;
-                app.pending_ask_sel = None;
+                if !app.pending_ask_options.is_empty() {
+                    app.pending_ask_options.push(OTHER_OPTION.to_string());
+                }
+                app.ask_started = Some(Instant::now());
             }
             // Background MCP connect results - stream in as each server resolves, so the
             // input box was usable immediately and status fills in place.
@@ -2477,6 +2635,110 @@ async fn event_loop(
     }
 }
 
+/// Re-resolve the context ceiling for whichever model is now live, and point both the
+/// compaction trigger and the gauge at it. Without this a mid-session switch leaves both on
+/// the boot model's window: unknown at boot means compaction never arms for the rest of the
+/// session, and a larger boot window means it arms past the new model's real limit. Follows
+/// the same precedence as launch - profile override, then `[models.<id>]`, then the
+/// provider entry, then the endpoint - and says why when it still comes up empty.
+async fn resync_ctx_window(app: &mut App, compactor: &Arc<context::Compactor>) {
+    let Ok(cfg) = config::load() else { return };
+    let profile_ceiling = cfg
+        .profiles
+        .get(&app.profile)
+        .and_then(|p| p.context_ceiling)
+        .map(|c| c as usize);
+    let configured = profile_ceiling
+        .or_else(|| cfg.models.get(&app.model).and_then(|m| m.context_window))
+        .or_else(|| {
+            cfg.providers
+                .get(&app.provider)
+                .and_then(|p| p.context_window)
+        });
+    let window = match configured {
+        Some(w) => Some(w),
+        None => match cfg
+            .providers
+            .get(&app.provider)
+            .and_then(|p| p.base_url.clone())
+        {
+            Some(base) => {
+                let probe = providers::probe_max_context(&base, &app.model).await;
+                if let Some(why) = probe.reason() {
+                    app.push(
+                        format!("  context window unset - {why} · /model ctx <tokens> to set it"),
+                        App::dim(),
+                    );
+                }
+                match probe {
+                    providers::CtxProbe::Found(n) => Some(n),
+                    _ => None,
+                }
+            }
+            None => None,
+        },
+    };
+    compactor.set_context_window(window);
+    app.ctx_window = compactor.context_window();
+}
+
+/// A question has been answered or dismissed: push the turn's start time forward by however
+/// long the user took, so the elapsed figure counts model work and not the wait for a human.
+fn resume_after_ask(app: &mut App) {
+    if let Some(asked) = app.ask_started.take() {
+        if let Some(started) = app.working {
+            app.working = Some(started + asked.elapsed());
+        }
+    }
+}
+
+/// Rows the agent panel needs: a header per agent plus its kept action lines, inside a
+/// border. Zero when nothing is running, so a normal turn looks exactly as before.
+fn agent_panel_rows(agents: &[AgentPane]) -> u16 {
+    if agents.is_empty() {
+        return 0;
+    }
+    let body: usize = agents.iter().map(|a| 1 + a.recent.len()).sum();
+    (body + 2).min(16) as u16
+}
+
+/// One agent per header line, with its recent actions indented under it.
+fn agent_panel_lines(agents: &[AgentPane], width: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    for a in agents {
+        let mark = if a.done { "\u{2713}" } else { "\u{2022}" };
+        let mut head = format!("{mark} {} {}", a.name, a.task);
+        if !a.outcome.is_empty() {
+            head.push_str(&format!("  ({})", a.outcome));
+        }
+        lines.push(Line::styled(
+            truncate_to(&head, width),
+            if a.done {
+                App::dim()
+            } else {
+                Style::default().add_modifier(Modifier::BOLD)
+            },
+        ));
+        for r in &a.recent {
+            lines.push(Line::styled(
+                truncate_to(&format!("    {r}"), width),
+                App::dim(),
+            ));
+        }
+    }
+    lines
+}
+
+/// Clip to the panel width so a long tool line never wraps and pushes panes off screen.
+fn truncate_to(s: &str, width: usize) -> String {
+    if s.chars().count() <= width {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(width.saturating_sub(1)).collect();
+    out.push('\u{2026}');
+    out
+}
+
 /// One frame of the INLINE viewport: in-turn indicator · framed composer · status bar.
 /// History is NOT drawn here - it lives in the terminal's native scrollback (flushed
 /// via `insert_before` in the event loop), so native scroll + selection work.
@@ -2484,23 +2746,51 @@ fn draw(f: &mut ratatui::Frame, app: &App) {
     let area = f.area(); // the inline viewport (height tracked to content by the event loop)
     let content_w = (area.width as usize).saturating_sub(4).max(1);
     let input_rows = composer_visual_rows(&app.input, content_w) as u16;
-    let max_input = area.height.saturating_sub(2).max(3);
+    // Spacer + indicator + status are fixed rows the composer cannot grow into.
+    let max_input = area.height.saturating_sub(4).max(3);
     // While the connect picker is up, the middle region becomes the list panel (windowed),
     // sized to the visible window + borders, bounded by the viewport.
     let input_h = if let Some(p) = &app.pending_pick {
         let win = p.rows.len().clamp(1, 8) as u16;
         (win + 2).clamp(3, max_input)
+    } else if app.pending_ask_sel.is_some() {
+        let win = app.pending_ask_options.len().clamp(1, 8) as u16;
+        (win + 2).clamp(3, max_input)
     } else {
         (input_rows + 2).clamp(3, max_input)
     };
+    let agents_h = agent_panel_rows(&app.agents).min(area.height.saturating_sub(input_h + 4));
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),       // in-turn indicator / approval / queued
-            Constraint::Length(input_h), // framed composer
-            Constraint::Length(1),       // status bar
+            // Unconditional gap between the last scrollback line and the viewport. The
+            // indicator below is blank only when idle, so without this the composer is
+            // flush against the transcript exactly when something needs reading.
+            Constraint::Length(1),
+            Constraint::Length(1), // in-turn indicator / approval / queued
+            // The indicator gets air on BOTH sides: it is a line about the work, not part
+            // of the transcript above it nor of the composer below it.
+            Constraint::Length(1),
+            Constraint::Length(agents_h), // live sub-agent panes (0 when none)
+            Constraint::Length(input_h),  // framed composer
+            Constraint::Length(1),        // status bar
         ])
         .split(area);
+    if agents_h > 0 {
+        let running = app.agents.iter().filter(|a| !a.done).count();
+        let total = app.agents.len();
+        let title = if running == 0 {
+            format!(" {total} agents done ")
+        } else {
+            format!(" {running} of {total} agents running ")
+        };
+        let inner_w = (chunks[3].width as usize).saturating_sub(2).max(1);
+        f.render_widget(
+            Paragraph::new(agent_panel_lines(&app.agents, inner_w))
+                .block(Block::default().borders(Borders::ALL).title(title)),
+            chunks[3],
+        );
+    }
 
     // Indicator: approval prompt > working shimmer (+ queued count) > queued count > blank.
     const WORDS: [&str; 6] = [
@@ -2529,6 +2819,13 @@ fn draw(f: &mut ratatui::Frame, app: &App) {
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         )
+    } else if app.pending_ask.is_some() {
+        // Waiting on a person, not on the model: no spinner and no elapsed counter, because
+        // nothing is running and there is no reason to make the user feel timed.
+        Line::styled(
+            "? your turn - answer above, or Esc to skip",
+            Style::default().fg(Color::Yellow),
+        )
     } else if let Some(started) = app.working {
         let sp = SPINNER[app.tick % SPINNER.len()];
         let secs = started.elapsed().as_secs();
@@ -2554,7 +2851,7 @@ fn draw(f: &mut ratatui::Frame, app: &App) {
     } else {
         Line::raw("")
     };
-    f.render_widget(Paragraph::new(indicator), chunks[0]);
+    f.render_widget(Paragraph::new(indicator), chunks[1]);
 
     // Framed composer; empty shows a dim placeholder. First line gets the "❯ " prompt,
     // continuation lines a matching 2-space indent.
@@ -2611,7 +2908,7 @@ fn draw(f: &mut ratatui::Frame, app: &App) {
         }
         (lines, cr, cc)
     };
-    let input_area = chunks[1];
+    let input_area = chunks[4];
     if let Some(p) = &app.pending_pick {
         // Connect picker: a windowed, scrolling, highlighted list in place of the composer.
         let win = (input_area.height.saturating_sub(2) as usize).max(1);
@@ -2660,6 +2957,38 @@ fn draw(f: &mut ratatui::Frame, app: &App) {
             Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(title)),
             input_area,
         );
+    } else if let Some(sel) = app.pending_ask_sel {
+        // Answering a question with options: the same highlighted list as the connect picker,
+        // in place of the composer, so ↑/↓ visibly move a choice instead of editing text.
+        let win = (input_area.height.saturating_sub(2) as usize).max(1);
+        let off = if sel >= win { sel + 1 - win } else { 0 };
+        let lines: Vec<Line> = app
+            .pending_ask_options
+            .iter()
+            .enumerate()
+            .skip(off)
+            .take(win)
+            .map(|(i, o)| {
+                let on = i == sel;
+                let style = if on { user_hl() } else { Style::default() };
+                Line::styled(
+                    format!("{}{}. {o}", if on { "▸ " } else { "  " }, i + 1),
+                    style,
+                )
+            })
+            .collect();
+        let hidden = app.pending_ask_options.len().saturating_sub(off + win);
+        let more = if hidden > 0 {
+            format!(" · {hidden}↓")
+        } else {
+            String::new()
+        };
+        f.render_widget(
+            Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(format!(
+                " answer - ↑/↓ move · enter pick · tab type your own · esc skip{more} "
+            ))),
+            input_area,
+        );
     } else {
         let inner_h = input_area.height.saturating_sub(2);
         let scroll = caret_row.saturating_sub(inner_h.saturating_sub(1));
@@ -2677,7 +3006,7 @@ fn draw(f: &mut ratatui::Frame, app: &App) {
     }
 
     // Status bar.
-    f.render_widget(Paragraph::new(status_line(app)), chunks[2]);
+    f.render_widget(Paragraph::new(status_line(app)), chunks[5]);
 }
 
 /// Config-driven status line: expand the user's
@@ -2986,5 +3315,285 @@ mod tests {
         let two = format!("{} extra", p.to_str().unwrap());
         assert_eq!(dropped_image_path(&two), None);
         std::fs::remove_file(&p).ok();
+    }
+}
+
+/// Inline markdown → styled spans, so `**bold**` renders bold instead of
+/// printing its asterisks. Hand-rolled rather than pulling a markdown crate:
+/// this handles the four things a model actually emits inline, and the
+/// transcript is already wrapped to width before it gets here.
+///
+/// Handles `**bold**`, `*italic*`, `` `code` `` and a leading `#` heading.
+/// Anything unmatched is emitted verbatim, so an unclosed marker degrades to
+/// the raw text it already was rather than eating the rest of the line.
+fn md_spans(text: &str, base: Style) -> Vec<Span<'static>> {
+    // A heading styles the whole line and keeps its hashes stripped.
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('#') {
+        let body = trimmed.trim_start_matches('#').trim_start();
+        if !body.is_empty() {
+            return vec![Span::styled(
+                body.to_string(),
+                base.add_modifier(Modifier::BOLD),
+            )];
+        }
+    }
+
+    let chars: Vec<char> = text.chars().collect();
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut plain = String::new();
+    let mut i = 0usize;
+
+    // Close `marker` starting at `from`; returns the inner text and the index
+    // just past the closing marker, or None when it is never closed.
+    let find_close = |from: usize, marker: &[char]| -> Option<(String, usize)> {
+        let mut j = from;
+        while j + marker.len() <= chars.len() {
+            if chars[j..j + marker.len()] == *marker {
+                let inner: String = chars[from..j].iter().collect();
+                // Empty emphasis (`****`) is not emphasis.
+                if inner.is_empty() {
+                    return None;
+                }
+                return Some((inner, j + marker.len()));
+            }
+            j += 1;
+        }
+        None
+    };
+
+    while i < chars.len() {
+        let rest = chars.len() - i;
+        let two_star = rest >= 2 && chars[i] == '*' && chars[i + 1] == '*';
+        let one_star = chars[i] == '*' && !two_star;
+        let tick = chars[i] == '`';
+
+        let hit = if two_star {
+            find_close(i + 2, &['*', '*']).map(|(s, n)| (s, n, base.add_modifier(Modifier::BOLD)))
+        } else if one_star {
+            find_close(i + 1, &['*']).map(|(s, n)| (s, n, base.add_modifier(Modifier::ITALIC)))
+        } else if tick {
+            // Code keeps the base colour but gains a dim ground so it reads as
+            // code without fighting the theme.
+            find_close(i + 1, &['`']).map(|(s, n)| (s, n, base.fg(Color::Cyan)))
+        } else {
+            None
+        };
+
+        match hit {
+            Some((inner, next, style)) => {
+                if !plain.is_empty() {
+                    spans.push(Span::styled(std::mem::take(&mut plain), base));
+                }
+                spans.push(Span::styled(inner, style));
+                i = next;
+            }
+            None => {
+                plain.push(chars[i]);
+                i += 1;
+            }
+        }
+    }
+    if !plain.is_empty() {
+        spans.push(Span::styled(plain, base));
+    }
+    if spans.is_empty() {
+        spans.push(Span::styled(String::new(), base));
+    }
+    spans
+}
+
+#[cfg(test)]
+mod md_tests {
+    use super::*;
+
+    fn rendered(s: &str) -> Vec<(String, bool)> {
+        md_spans(s, Style::default())
+            .into_iter()
+            .map(|sp| {
+                (
+                    sp.content.to_string(),
+                    sp.style.add_modifier.contains(Modifier::BOLD),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn bold_markers_are_consumed_not_printed() {
+        assert_eq!(
+            rendered("a **b** c"),
+            vec![
+                ("a ".to_string(), false),
+                ("b".to_string(), true),
+                (" c".to_string(), false)
+            ]
+        );
+    }
+
+    #[test]
+    fn unclosed_marker_stays_literal() {
+        // Degrading to the raw text is correct; swallowing the rest of the line
+        // would lose content.
+        assert_eq!(rendered("a **b c"), vec![("a **b c".to_string(), false)]);
+    }
+
+    #[test]
+    fn empty_emphasis_is_not_emphasis() {
+        assert_eq!(rendered("****"), vec![("****".to_string(), false)]);
+    }
+
+    #[test]
+    fn heading_drops_its_hashes_and_bolds() {
+        assert_eq!(rendered("## Scope"), vec![("Scope".to_string(), true)]);
+    }
+
+    #[test]
+    fn plain_text_is_one_span() {
+        assert_eq!(
+            rendered("nothing here"),
+            vec![("nothing here".to_string(), false)]
+        );
+    }
+
+    #[test]
+    fn inline_code_is_styled_and_unwrapped() {
+        let out = md_spans("use `cargo test` now", Style::default());
+        let texts: Vec<String> = out.iter().map(|s| s.content.to_string()).collect();
+        assert_eq!(texts, vec!["use ", "cargo test", " now"]);
+    }
+}
+
+#[cfg(test)]
+mod ask_other_tests {
+    use super::*;
+
+    #[test]
+    fn a_free_text_row_is_appended_to_whatever_the_model_suggested() {
+        // The model never authors this row and is not told about it, so it cannot be
+        // forgotten or spent as one of the model's own suggestions.
+        let mut options = vec!["neo2 only".to_string(), "both repos".to_string()];
+        if !options.is_empty() {
+            options.push(OTHER_OPTION.to_string());
+        }
+        assert_eq!(options.len(), 3);
+        assert_eq!(options[2], OTHER_OPTION);
+    }
+
+    #[test]
+    fn a_question_with_no_options_stays_free_text_only() {
+        // Nothing to pick from means the composer is already the answer: no lone
+        // "Other" row that picks between itself.
+        let mut options: Vec<String> = Vec::new();
+        if !options.is_empty() {
+            options.push(OTHER_OPTION.to_string());
+        }
+        assert!(options.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod agent_pane_tests {
+    use super::*;
+
+    fn pane(name: &str) -> AgentPane {
+        AgentPane {
+            name: name.to_string(),
+            task: String::new(),
+            outcome: String::new(),
+            recent: std::collections::VecDeque::new(),
+            done: false,
+        }
+    }
+
+    #[test]
+    fn the_start_line_becomes_the_header_task_not_an_action() {
+        let mut p = pane("swarm#1");
+        p.note("started: review the parser");
+        assert_eq!(p.task, "review the parser");
+        assert!(p.recent.is_empty());
+    }
+
+    #[test]
+    fn only_the_last_few_actions_are_kept() {
+        let mut p = pane("swarm#1");
+        for i in 1..=6 {
+            p.note(&format!("\u{2192} read_file f{i}"));
+        }
+        assert_eq!(p.recent.len(), AGENT_PANE_LINES);
+        assert!(p.recent.back().unwrap().contains("f6"));
+        assert!(!p.recent.iter().any(|l| l.contains("f1")));
+    }
+
+    #[test]
+    fn tool_output_is_not_an_action_and_never_fills_the_ring() {
+        let mut p = pane("swarm#1");
+        p.note("\u{2192} web_fetch https://example.test");
+        p.note("\u{23bf} {\"total_count\":2,\"items\":[...]}");
+        p.note("\u{23bf} … (+137 lines)");
+        assert_eq!(
+            p.recent.len(),
+            1,
+            "only the dispatch is an action: {:?}",
+            p.recent
+        );
+        assert!(p.recent[0].contains("web_fetch"));
+    }
+
+    #[test]
+    fn the_outcome_goes_to_the_header_not_the_action_list() {
+        let mut p = pane("swarm#1");
+        p.note("\u{2192} read_file a.rs");
+        p.note("done · 96257 tok · 359.3s");
+        assert!(p.done);
+        assert_eq!(p.outcome, "done · 96257 tok · 359.3s");
+        // The summary must not cost a slot that shows live work.
+        assert_eq!(p.recent.len(), 1);
+        let head: String = agent_panel_lines(&[p], 200)[0]
+            .spans
+            .iter()
+            .map(|s| s.content.to_string())
+            .collect();
+        assert!(head.contains("96257 tok"), "got: {head}");
+    }
+
+    #[test]
+    fn a_done_line_marks_the_pane_finished() {
+        let mut p = pane("swarm#1");
+        assert!(!p.done);
+        p.note("done in 4s");
+        assert!(p.done);
+    }
+
+    #[test]
+    fn no_agents_means_no_panel_rows_so_a_normal_turn_is_unchanged() {
+        assert_eq!(agent_panel_rows(&[]), 0);
+    }
+
+    #[test]
+    fn each_agent_gets_a_header_and_its_own_action_lines() {
+        let mut a = pane("swarm#1");
+        a.note("started: audit deps");
+        a.note("\u{2192} grep Cargo.toml");
+        let mut b = pane("swarm#2");
+        b.note("started: check tests");
+        let panes = vec![a, b];
+        let lines = agent_panel_lines(&panes, 80);
+        let text: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.to_string()).collect())
+            .collect();
+        assert!(text[0].contains("swarm#1") && text[0].contains("audit deps"));
+        assert!(text[1].contains("grep Cargo.toml"));
+        assert!(text[2].contains("swarm#2") && text[2].contains("check tests"));
+        // 2 headers + 1 action
+        assert_eq!(text.len(), 3);
+        assert_eq!(agent_panel_rows(&panes), 5); // 3 body + 2 border
+    }
+
+    #[test]
+    fn a_long_action_is_clipped_so_it_cannot_push_panes_off_screen() {
+        assert_eq!(truncate_to("abcdefghij", 5), "abcd\u{2026}");
+        assert_eq!(truncate_to("abc", 5), "abc");
     }
 }

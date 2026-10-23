@@ -1065,16 +1065,15 @@ pub async fn build_kernel(
     // Auto-compaction: layered token-budget compaction at PreModel (fires at 90%
     // of the model's context window; summarizes via the primary provider).
     // Context ceiling precedence: profile override → per-MODEL `[models.<id>]`
-    // (context is a model property, not the machine's) → provider-level →
-    // safe default.
+    // (context is a model property, not the machine's) → provider-level.
     let mut context_window = profile
         .and_then(|p| p.context_ceiling)
         .map(|c| c as usize)
         .or_else(|| cfg.models.get(&model).and_then(|m| m.context_window))
         .or(ppc.context_window);
     // Nothing configured it: ask the endpoint what the model's window actually is. Local
-    // servers report it (vLLM `max_model_len`, etc.); closed cloud vendors usually don't,
-    // so this stays None there and drops to the default. Reads only what the server says.
+    // servers report it (vLLM `max_model_len`, etc.); closed cloud vendors usually don't.
+    // Reads only what the server says.
     if context_window.is_none() {
         if let Some(base) = ppc.base_url.as_deref() {
             context_window = providers::model_max_context(base, &model).await;
@@ -1150,18 +1149,21 @@ pub async fn build_kernel(
         .map(|t| Guarded::wrap(t, approver.clone()))
         .collect();
     // swarm: parallel multi-agent orchestration. Sub-agents are READ-ONLY (safe
-    // to run concurrently - no write conflicts), bounded to 4 at a time.
+    // to run concurrently - no write conflicts).
     let swarm_tools: Vec<Arc<dyn Tool>> = tools::builtin()
         .into_iter()
         .filter(|t| t.kind() == ToolKind::Read)
         .map(|t| Guarded::wrap(t, approver.clone()))
         .collect();
+    // The main agent holds a stream of its own, so an endpoint serving N concurrent
+    // requests wants N-1 agents. Default 2 rather than the endpoint's unknown ceiling.
+    let agent_concurrency = cfg.defaults.agent_concurrency.unwrap_or(2).max(1);
     reg.add_tool(Arc::new(Swarm {
         provider: provider.clone(),
         model: model.clone(),
         tools: swarm_tools,
         system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
-        max_concurrent: 4,
+        max_concurrent: agent_concurrency,
     }));
 
     reg.add_tool(Arc::new(Agent {
@@ -1714,9 +1716,10 @@ impl StreamSink for AgentSink {
     async fn send(&self, ev: StreamEvent) {
         if let StreamEvent::Notice { level, text } = ev {
             self.inner
-                .send(StreamEvent::Notice {
+                .send(StreamEvent::AgentActivity {
+                    agent: self.name.clone(),
                     level,
-                    text: format!("[{}] {text}", self.name),
+                    text,
                 })
                 .await;
         }
@@ -1766,9 +1769,18 @@ async fn run_sub_kernel(
         None => Box::new(NullSink),
     };
     let started = std::time::Instant::now();
+    // Carry the task on the start line: it is what names the agent in the UI, and a pane
+    // header with no label cannot be told apart from its neighbour.
+    let label: String = task
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(60)
+        .collect();
     sink.send(StreamEvent::Notice {
         level: NoticeLevel::Progress,
-        text: "started".into(),
+        text: format!("started: {label}"),
     })
     .await;
     let result = kernel.run_turn(task, &ctx, &*sink).await;
@@ -2402,6 +2414,30 @@ impl StreamSink for StdoutSink {
 }
 
 /// One-shot: run a single prompt and stream the answer to stdout.
+/// Run one turn inside an EXISTING session and append it to that session's
+/// transcript, so the CLI and a companion app read one conversation rather than
+/// two copies. `approver` is the caller's policy: a remote client supplies one
+/// that routes the prompt to the device, not to this terminal's stdin.
+pub async fn run_turn_in_session(
+    cfg: &Config,
+    session_path: &std::path::Path,
+    approver: Arc<dyn Approver>,
+    sink: &dyn StreamSink,
+    prompt: &str,
+) -> anyhow::Result<String> {
+    let (kernel, store, _compactor, _snapshots, _ctl) =
+        build_kernel(cfg, approver, None, None).await?;
+    // Load the prior turns so the model has the conversation, then point the
+    // store at the same file so the new turns land in it.
+    store.continue_from(session_path);
+    store.set_transcript(session_path.to_path_buf());
+    let ctx = Ctx::default();
+    // The caller's sink receives every event, so a remote client sees tool
+    // dispatches as they happen rather than only the final text.
+    let outcome = kernel.run_turn(prompt, &ctx, sink).await?;
+    Ok(outcome.text)
+}
+
 pub async fn run_once(cfg: &Config, prompt: &str) -> anyhow::Result<()> {
     let (kernel, _session, _compactor, _snapshots, _ctl) =
         build_kernel(cfg, Arc::new(StdinApprover), None, None).await?;
