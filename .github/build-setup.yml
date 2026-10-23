@@ -7,3 +7,28 @@
     cd editors/vscode
     npm ci
     npx --yes @vscode/vsce package -o oxio.vsix
+# Publish from ONE target only. This fragment runs in every build-local-artifacts job (4 targets),
+# and the Marketplace rejects a duplicate version, so publishing from all four means three failures.
+# Tag pushes only: a PR build has nothing to publish.
+- name: Publish the VS Code companion to the Marketplace
+  if: ${{ contains(join(matrix.targets), 'x86_64-unknown-linux-gnu') && startsWith(github.ref, 'refs/tags/') }}
+  env:
+    VSCE_PAT: ${{ secrets.VSCE_PAT }}
+  run: |
+    cd editors/vscode
+    if [ -z "$VSCE_PAT" ]; then
+      echo "VSCE_PAT not set - skipping Marketplace publish (the bundled install path is unaffected)."
+      exit 0
+    fi
+    local_ver=$(node -p "require('./package.json').version")
+    # The extension is versioned independently of the CLI, so a release can carry an extension
+    # version that is already live. Compare before publishing rather than letting vsce fail on it:
+    # a duplicate-version error would fail the whole release over a step with nothing to do.
+    live_ver=$(npx --yes @vscode/vsce show limkc.oxio --json 2>/dev/null \
+      | node -p "try{JSON.parse(require('fs').readFileSync(0,'utf8')).versions[0].version}catch(e){''}" || true)
+    echo "extension: local=$local_ver live=${live_ver:-none}"
+    if [ "$local_ver" = "$live_ver" ]; then
+      echo "version $local_ver already on the Marketplace - nothing to publish."
+      exit 0
+    fi
+    npx --yes @vscode/vsce publish --packagePath oxio.vsix
