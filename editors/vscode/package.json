@@ -1,9 +1,9 @@
 {
   "name": "oxio",
   "displayName": "oxio",
-  "description": "Sends the active editor selection to the oxio CLI running in the integrated terminal.",
+  "description": "Sends the active editor selection to the oxio CLI running in the integrated terminal, and shows its file changes as a native diff you accept or reject.",
   "version": "0.1.6",
-  "publisher": "oxio",
+  "publisher": "limkc",
   "engines": {
     "vscode": "^1.80.0"
   },
