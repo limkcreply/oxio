@@ -35,6 +35,17 @@ const MAX_OUTPUT: usize = 64 * 1024;
 /// even before the byte cap bites.
 const MAX_MATCHES: usize = 1000;
 
+/// The shell to run a one-line command through, and the flag that takes the command
+/// as its single argument. `cmd` on Windows (always present, no optional dependency
+/// on Git-for-Windows supplying `sh.exe`); `sh` everywhere else.
+pub fn shell_program() -> (&'static str, &'static str) {
+    if cfg!(windows) {
+        ("cmd", "/C")
+    } else {
+        ("sh", "-c")
+    }
+}
+
 fn cap(mut s: String) -> String {
     if s.len() > MAX_OUTPUT {
         s.truncate(MAX_OUTPUT);
@@ -128,6 +139,31 @@ fn patch_files(patch: &str) -> Vec<String> {
                 .find_map(|pfx| l.strip_prefix(pfx).map(|r| r.trim().to_string()))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod shell_program_tests {
+    use super::*;
+
+    #[test]
+    fn picks_the_shell_this_binary_was_built_for() {
+        // cfg!(windows) is compile-time, so this asserts shell_program() tracks it
+        // exactly - the test runs under the same cfg as the function it checks.
+        let (program, flag) = shell_program();
+        if cfg!(windows) {
+            assert_eq!((program, flag), ("cmd", "/C"));
+        } else {
+            assert_eq!((program, flag), ("sh", "-c"));
+        }
+    }
+
+    #[test]
+    fn the_search_classifier_knows_every_platform_s_search_commands() {
+        assert!(is_search_command("find . -iname '*.rs'"));
+        assert!(is_search_command("where /R C:\\ oxio.exe"));
+        assert!(is_search_command("Get-ChildItem -Recurse -Filter x"));
+        assert!(!is_search_command("echo hello"));
+    }
 }
 
 #[cfg(test)]
@@ -747,7 +783,17 @@ fn looks_like_no_log_results(stdout: &[u8]) -> bool {
 /// means "look wider" (vs a non-search command that just happens to print nothing). Kept to
 /// unambiguous searchers; `ls`/`cat` are excluded (empty is usually the real answer there).
 fn is_search_command(cmd: &str) -> bool {
-    const SEARCHERS: [&str; 7] = ["find", "grep", "rg", "ag", "locate", "mdfind", "fd"];
+    const SEARCHERS: [&str; 9] = [
+        "find",
+        "grep",
+        "rg",
+        "ag",
+        "locate",
+        "mdfind",
+        "fd",
+        "where",
+        "Get-ChildItem",
+    ];
     cmd.split(|c: char| c.is_whitespace() || matches!(c, '|' | ';' | '&' | '(' | '`'))
         .any(|tok| SEARCHERS.contains(&tok))
 }
@@ -1818,8 +1864,9 @@ impl Tasks {
 
     /// Spawn a command detached, draining its output into the registry; returns id.
     fn spawn(&self, command: &str, cwd: Option<&str>) -> std::result::Result<u64, String> {
-        let mut cmd = tokio::process::Command::new("sh");
-        cmd.arg("-c")
+        let (program, flag) = shell_program();
+        let mut cmd = tokio::process::Command::new(program);
+        cmd.arg(flag)
             .arg(command)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1852,11 +1899,12 @@ impl Tasks {
     }
 }
 
-/// Run a shell command via `sh -c`. `kind()=Write` (arbitrary exec), so
-/// `safety::Guarded` gates it. Foreground: `kill_on_drop`, so the kernel's
-/// `guard()` kills it on cancel/deadline (no orphan). `background:true` runs it
-/// detached and returns a task id to poll with `task_output`. v1 GATE-ONLY - no
-/// OS sandbox (deferred as its own module).
+/// Run a shell command via `sh -c` (`cmd /C` on Windows - see `shell_program`).
+/// `kind()=Write` (arbitrary exec), so `safety::Guarded` gates it. Foreground:
+/// `kill_on_drop`, so the kernel's `guard()` kills it on cancel/deadline (no
+/// orphan). `background:true` runs it detached and returns a task id to poll
+/// with `task_output`. v1 GATE-ONLY - no OS sandbox (deferred as its own module;
+/// macOS has one, see `sandbox::available` - Linux and Windows do not yet).
 pub struct BashTool {
     tasks: Arc<Tasks>,
 }
@@ -1872,15 +1920,19 @@ impl Tool for BashTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "bash".into(),
-            description: "Run a shell command via `sh -c`; returns combined stdout/stderr + exit code. \
+            description: format!(
+                "Run a shell command via `{}`; returns combined stdout/stderr + exit code. \
 Use for builds, tests, git, and anything without a dedicated tool. Set `background:true` for a \
 long-running command - it returns a task id you poll with `task_output`. Prefer the dedicated tools \
-when they fit.\n\
+when they fit. The OS in the environment block decides the command syntax - POSIX (`sh`) on macOS/Linux, \
+`cmd.exe` on Windows (no `&&`-as-sh, no `~`, `dir` not `ls`, backslash paths).\n\
 To LOCATE a file/resource machine-wide: try an index first for a fast hit (`mdfind -name X` on macOS, \
-`locate X` on Linux - see the OS in the environment block), then `find / -iname '*X*' 2>/dev/null` is \
-the DEFINITIVE check - it's the only thing that proves absence. Start at `~` and widen to `/` if empty. \
-Empty in the current directory is NEVER the machine-wide answer."
-                .into(),
+`locate X` on Linux, `where /R C:\\ X` or `Get-ChildItem -Recurse -Filter X` on Windows), then on \
+macOS/Linux `find / -iname '*X*' 2>/dev/null` is the DEFINITIVE check - it's the only thing that \
+proves absence. Start at `~` and widen to `/` if empty. Empty in the current directory is NEVER the \
+machine-wide answer.",
+                shell_program().0
+            ),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1936,12 +1988,15 @@ Empty in the current directory is NEVER the machine-wide answer."
         // If a sandbox policy is active (OXIO_SANDBOX set - the prompt-off path), run
         // the shell under seatbelt: writes confined to cwd+temp, network off by default.
         // Unset (the interactive, approval-gated path) → run unwrapped, unchanged.
-        let base_args = vec!["-c".to_string(), command.to_string()];
+        let (shell, flag) = shell_program();
+        let base_args = vec![flag.to_string(), command.to_string()];
         let (program, args) = match sandbox::policy_from_env(&cwd) {
+            // The sandbox is macOS-only (see sandbox::available), so this arm never
+            // actually fires on Windows - kept as the real shell name regardless.
             Some(policy) => {
-                sandbox::wrap(&policy, "sh", &base_args).unwrap_or(("sh".to_string(), base_args))
+                sandbox::wrap(&policy, shell, &base_args).unwrap_or((shell.to_string(), base_args))
             }
-            None => ("sh".to_string(), base_args),
+            None => (shell.to_string(), base_args),
         };
         let mut cmd = tokio::process::Command::new(&program);
         cmd.args(&args);
