@@ -531,8 +531,9 @@ impl Observer for HookRunner {
         };
         for h in &self.hooks {
             if h.on == event {
-                let _ = tokio::process::Command::new("sh")
-                    .arg("-c")
+                let (program, flag) = tools::shell_program();
+                let _ = tokio::process::Command::new(program)
+                    .arg(flag)
                     .arg(&h.run)
                     .env("OXIO_HOOK_EVENT", event)
                     .env("OXIO_MODEL", &state.model)

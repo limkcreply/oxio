@@ -94,7 +94,8 @@ pub struct RateCfg {
     pub long_cache_write: Option<f64>,
 }
 
-/// A user shell hook: run `run` (via `sh -c`) when lifecycle event `on` fires.
+/// A user shell hook: run `run` (via `sh -c`, or `cmd /C` on Windows) when
+/// lifecycle event `on` fires.
 /// Events: `pre_turn` / `post_turn` / `pre_model` / `post_model` / `pre_tool` /
 /// `post_tool` / `on_error`. Context is passed via env (`OXIO_HOOK_EVENT`,
 /// `OXIO_MODEL`). Observational (non-blocking); the blocking/deny variant is a later refinement.
