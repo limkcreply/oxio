@@ -307,30 +307,43 @@ async fn main() -> anyhow::Result<()> {
                 .spawn()
                 .ok();
 
-            match b.pairing_code() {
-                Some(c) => {
-                    println!("\n  pairing code:  {c}");
-                    println!("  address:       {}:{}", lan_ip(), addr.port());
-                    if _advert.is_some() {
-                        println!("  bonjour:       oxio._oxio._tcp.local (address-proof)");
-                    }
-                    if dev_code.is_some() {
-                        println!("\n  DEVELOPER MODE: this code is pinned and reusable.");
-                        println!("  It survives restarts, so a rebuild never forces a re-pair.");
-                        println!("  Only use it on a network you trust.\n");
+            let address = format!("{}:{}", lan_ip(), addr.port());
+            if b.pairing_code().is_none() {
+                println!("\n  address:       {address}");
+                println!(
+                    "  paired:        {} device(s), last paired {}",
+                    b.paired_count(),
+                    bridge::Bridge::last_paired()
+                        .map(ago)
+                        .unwrap_or_else(|| "at an unknown time".into())
+                );
+                if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                    use std::io::Write as _;
+                    print!("\n  Pair a new device instead? It replaces the paired one. [y/N]: ");
+                    let _ = std::io::stdout().flush();
+                    let mut line = String::new();
+                    let _ = std::io::stdin().read_line(&mut line);
+                    if line.trim().eq_ignore_ascii_case("y") {
+                        b.revoke_all();
+                        println!("  forgot the paired device.");
                     } else {
-                        println!("\n  Enter the code once in the app. It works exactly once.");
-                        println!("  Everything but pairing needs the token it returns.\n");
+                        println!("  keeping the paired device.\n");
                     }
                 }
-                // Already paired: say so, or a user staring at a codeless screen
-                // assumes the listener failed to start.
-                None => {
-                    println!("\n  address:       {addr}");
-                    println!("  already paired - no code needed.");
-                    println!(
-                        "  Run `oxio bridge --repair` to forget devices and get a new code.\n"
-                    );
+            }
+            if let Some(c) = b.pairing_code() {
+                println!("\n  pairing code:  {c}");
+                println!("  address:       {address}");
+                if _advert.is_some() {
+                    println!("  bonjour:       oxio._oxio._tcp.local (address-proof)");
+                }
+                if dev_code.is_some() {
+                    println!("\n  DEVELOPER MODE: this code is pinned and reusable.");
+                    println!("  It survives restarts, so a rebuild never forces a re-pair.");
+                    println!("  Only use it on a network you trust.\n");
+                } else {
+                    println!("\n  Enter the code once in the app. It works exactly once.");
+                    println!("  Everything but pairing needs the token it returns.\n");
                 }
             }
             b.serve(addr).await?;
@@ -387,6 +400,16 @@ async fn main() -> anyhow::Result<()> {
 /// This machine's current LAN address, for the banner. Printing the bind address
 /// (`0.0.0.0`) is useless to someone typing it into a phone, and a remembered IP
 /// goes stale the moment DHCP renews.
+fn ago(t: std::time::SystemTime) -> String {
+    let secs = t.elapsed().map(|d| d.as_secs()).unwrap_or(0);
+    match secs {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", secs / 60),
+        3600..=86_399 => format!("{} h ago", secs / 3600),
+        _ => format!("{} days ago", secs / 86_400),
+    }
+}
+
 fn lan_ip() -> String {
     for iface in ["en0", "en1"] {
         if let Ok(out) = std::process::Command::new("ipconfig")
