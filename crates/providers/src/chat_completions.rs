@@ -108,7 +108,28 @@ impl ChatCompletionsAdapter {
         if stream {
             body["stream_options"] = json!({ "include_usage": true });
         }
+        if self.base_url.contains("bedrock-runtime") {
+            mark_system_for_cache(&mut body);
+        }
         body
+    }
+}
+
+/// Bedrock caches only up to an explicit breakpoint for some models, so the system
+/// prompt is sent as a text part carrying one.
+fn mark_system_for_cache(body: &mut Value) {
+    let Some(sys) = body["messages"]
+        .as_array_mut()
+        .and_then(|m| m.iter_mut().find(|m| m["role"] == "system"))
+    else {
+        return;
+    };
+    if let Some(text) = sys["content"].as_str().map(str::to_owned) {
+        sys["content"] = json!([{
+            "type": "text",
+            "text": text,
+            "prompt_cache_breakpoint": { "mode": "explicit" }
+        }]);
     }
 }
 
@@ -417,18 +438,18 @@ fn tool_to_oai(t: &ToolSpec) -> Value {
     })
 }
 
-/// DeepSeek reports cache hits as `prompt_cache_hit_tokens`.
+/// DeepSeek reports cache hits as `prompt_cache_hit_tokens`; Bedrock adds `cache_write_tokens`.
 fn usage_from(u: &Value) -> Usage {
     let n = |v: Option<&Value>| v.and_then(|x| x.as_u64()).unwrap_or(0);
-    let cached = u
-        .get("prompt_tokens_details")
+    let details = u.get("prompt_tokens_details");
+    let cached = details
         .and_then(|d| d.get("cached_tokens"))
         .or_else(|| u.get("prompt_cache_hit_tokens"));
     Usage {
         input_tokens: n(u.get("prompt_tokens")),
         output_tokens: n(u.get("completion_tokens")),
         cache_read_tokens: n(cached),
-        cache_write_tokens: 0,
+        cache_write_tokens: n(details.and_then(|d| d.get("cache_write_tokens"))),
         reasoning_tokens: n(u
             .get("completion_tokens_details")
             .and_then(|d| d.get("reasoning_tokens"))),

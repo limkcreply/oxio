@@ -87,16 +87,25 @@ impl AnthropicAdapter {
             "stream": stream,
         });
         if !system.is_empty() {
-            body["system"] = system.into();
+            body["system"] = json!([{ "type": "text", "text": system, "cache_control": cache() }]);
         }
         if !req.tools.is_empty() {
-            body["tools"] = req
-                .tools
-                .iter()
-                .map(tool_to_anthropic)
-                .collect::<Vec<_>>()
-                .into();
+            let mut tools: Vec<Value> = req.tools.iter().map(tool_to_anthropic).collect();
+            if let Some(last) = tools.last_mut() {
+                last["cache_control"] = cache();
+            }
+            body["tools"] = tools.into();
             body["tool_choice"] = json!({ "type": "auto" });
+        }
+        // One conversation marker, on the end of the request: the next request's prefix
+        // then reads everything up to here from cache.
+        if let Some(block) = body["messages"]
+            .as_array_mut()
+            .and_then(|m| m.last_mut())
+            .and_then(|m| m["content"].as_array_mut())
+            .and_then(|c| c.last_mut())
+        {
+            block["cache_control"] = cache();
         }
         // Anthropic has no reasoning_effort knob; temperature applies to all models.
         if let Some(t) = req.params.temperature.or(s.temperature) {
@@ -386,6 +395,10 @@ fn tool_to_anthropic(t: &ToolSpec) -> Value {
 
 /// Parse a non-streaming `/messages` result: `content` is a block array of
 /// `text` / `tool_use`; `usage` holds token counts; `stop_reason` the finish.
+fn cache() -> Value {
+    json!({ "type": "ephemeral" })
+}
+
 /// Anthropic's `input_tokens` excludes cache reads and writes.
 fn usage_from(u: &Value) -> Usage {
     let n = |k: &str| u.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
