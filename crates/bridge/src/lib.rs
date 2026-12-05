@@ -145,7 +145,7 @@ impl Bridge {
             return None;
         }
         // A pinned code stays usable; a generated one is spent on first use.
-        if std::env::var_os("OXIO_BRIDGE_CODE").is_none() {
+        if !cfg!(debug_assertions) || std::env::var_os("OXIO_BRIDGE_CODE").is_none() {
             *slot = None;
         }
         let token = new_token();

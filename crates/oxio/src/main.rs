@@ -237,11 +237,15 @@ async fn main() -> anyhow::Result<()> {
                 .map_err(|_| anyhow::anyhow!("--bind must be host:port, got '{bind}'"))?;
             // Flag wins; the env var is the way to make it permanent in a shell
             // profile without retyping it on every start.
+            if !cfg!(debug_assertions) && code.is_some() {
+                anyhow::bail!("--code is a development option and is not in release builds");
+            }
             let dev_code = code.clone().or_else(|| {
                 std::env::var("OXIO_BRIDGE_CODE")
                     .ok()
                     .filter(|s| !s.is_empty())
             });
+            let dev_code = dev_code.filter(|_| cfg!(debug_assertions));
             if let Some(c) = &dev_code {
                 // Make the pinned code visible to the pairing path so it is not
                 // consumed on first use.
