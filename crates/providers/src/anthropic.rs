@@ -87,16 +87,25 @@ impl AnthropicAdapter {
             "stream": stream,
         });
         if !system.is_empty() {
-            body["system"] = system.into();
+            body["system"] = json!([{ "type": "text", "text": system, "cache_control": cache() }]);
         }
         if !req.tools.is_empty() {
-            body["tools"] = req
-                .tools
-                .iter()
-                .map(tool_to_anthropic)
-                .collect::<Vec<_>>()
-                .into();
+            let mut tools: Vec<Value> = req.tools.iter().map(tool_to_anthropic).collect();
+            if let Some(last) = tools.last_mut() {
+                last["cache_control"] = cache();
+            }
+            body["tools"] = tools.into();
             body["tool_choice"] = json!({ "type": "auto" });
+        }
+        // One conversation marker, on the end of the request: the next request's prefix
+        // then reads everything up to here from cache.
+        if let Some(block) = body["messages"]
+            .as_array_mut()
+            .and_then(|m| m.last_mut())
+            .and_then(|m| m["content"].as_array_mut())
+            .and_then(|c| c.last_mut())
+        {
+            block["cache_control"] = cache();
         }
         // Anthropic has no reasoning_effort knob; temperature applies to all models.
         if let Some(t) = req.params.temperature.or(s.temperature) {
@@ -386,6 +395,10 @@ fn tool_to_anthropic(t: &ToolSpec) -> Value {
 
 /// Parse a non-streaming `/messages` result: `content` is a block array of
 /// `text` / `tool_use`; `usage` holds token counts; `stop_reason` the finish.
+fn cache() -> Value {
+    json!({ "type": "ephemeral" })
+}
+
 /// Anthropic's `input_tokens` excludes cache reads and writes.
 fn usage_from(u: &Value) -> Usage {
     let n = |k: &str| u.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
@@ -506,7 +519,7 @@ mod tests {
             ),
             false,
         );
-        assert_eq!(b["system"], "be terse");
+        assert_eq!(b["system"][0]["text"], "be terse");
         assert!(
             b["max_tokens"].as_u64().unwrap() > 0,
             "max_tokens is required by Anthropic"
@@ -576,6 +589,43 @@ mod tests {
         assert_eq!(b["tools"][0]["name"], "grep");
         assert_eq!(b["tools"][0]["input_schema"]["type"], "object");
         assert_eq!(b["tool_choice"]["type"], "auto");
+    }
+
+    #[test]
+    fn marks_system_tools_and_last_block_for_caching() {
+        let a = AnthropicAdapter::new("a", "http://x", "m", None);
+        let tool = |n: &str| ToolSpec {
+            name: n.into(),
+            description: "d".into(),
+            input_schema: json!({"type":"object"}),
+        };
+        let b = a.build_body(
+            &req(
+                vec![
+                    Message::text(Role::System, "sys"),
+                    Message::text(Role::User, "first"),
+                    Message::text(Role::Assistant, "reply"),
+                    Message::text(Role::User, "second"),
+                ],
+                vec![tool("a"), tool("b")],
+            ),
+            false,
+        );
+        let eph = json!({ "type": "ephemeral" });
+        assert_eq!(b["system"][0]["cache_control"], eph);
+        assert!(b["tools"][0].get("cache_control").is_none());
+        assert_eq!(b["tools"][1]["cache_control"], eph);
+        let msgs = b["messages"].as_array().unwrap();
+        let marked: Vec<usize> = (0..msgs.len())
+            .filter(|i| {
+                msgs[*i]["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.get("cache_control").is_some())
+            })
+            .collect();
+        assert_eq!(marked, vec![msgs.len() - 1]);
     }
 
     #[test]

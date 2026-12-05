@@ -108,7 +108,28 @@ impl ChatCompletionsAdapter {
         if stream {
             body["stream_options"] = json!({ "include_usage": true });
         }
+        if self.base_url.contains("bedrock-runtime") {
+            mark_system_for_cache(&mut body);
+        }
         body
+    }
+}
+
+/// Bedrock caches only up to an explicit breakpoint for some models, so the system
+/// prompt is sent as a text part carrying one.
+fn mark_system_for_cache(body: &mut Value) {
+    let Some(sys) = body["messages"]
+        .as_array_mut()
+        .and_then(|m| m.iter_mut().find(|m| m["role"] == "system"))
+    else {
+        return;
+    };
+    if let Some(text) = sys["content"].as_str().map(str::to_owned) {
+        sys["content"] = json!([{
+            "type": "text",
+            "text": text,
+            "prompt_cache_breakpoint": { "mode": "explicit" }
+        }]);
     }
 }
 
@@ -417,18 +438,18 @@ fn tool_to_oai(t: &ToolSpec) -> Value {
     })
 }
 
-/// DeepSeek reports cache hits as `prompt_cache_hit_tokens`.
+/// DeepSeek reports cache hits as `prompt_cache_hit_tokens`; Bedrock adds `cache_write_tokens`.
 fn usage_from(u: &Value) -> Usage {
     let n = |v: Option<&Value>| v.and_then(|x| x.as_u64()).unwrap_or(0);
-    let cached = u
-        .get("prompt_tokens_details")
+    let details = u.get("prompt_tokens_details");
+    let cached = details
         .and_then(|d| d.get("cached_tokens"))
         .or_else(|| u.get("prompt_cache_hit_tokens"));
     Usage {
         input_tokens: n(u.get("prompt_tokens")),
         output_tokens: n(u.get("completion_tokens")),
         cache_read_tokens: n(cached),
-        cache_write_tokens: 0,
+        cache_write_tokens: n(details.and_then(|d| d.get("cache_write_tokens"))),
         reasoning_tokens: n(u
             .get("completion_tokens_details")
             .and_then(|d| d.get("reasoning_tokens"))),
@@ -515,6 +536,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bedrock_system_prompt_carries_a_cache_breakpoint() {
+        let req = Request {
+            model: String::new(),
+            messages: vec![
+                Message::text(Role::System, "sys"),
+                Message::text(Role::User, "hi"),
+            ],
+            tools: vec![],
+            params: oxio_core::Params::default(),
+        };
+        let bedrock = ChatCompletionsAdapter::new(
+            "b",
+            "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1",
+            "m",
+            None,
+        );
+        let b = bedrock.build_body(&req, false);
+        assert_eq!(
+            b["messages"][0]["content"][0]["prompt_cache_breakpoint"]["mode"],
+            "explicit"
+        );
+        let other = ChatCompletionsAdapter::new("o", "https://api.openai.com/v1", "m", None);
+        assert_eq!(
+            other.build_body(&req, false)["messages"][0]["content"],
+            "sys"
+        );
+    }
+
+    #[test]
     fn usage_reads_cached_and_reasoning_subsets() {
         let u = usage_from(&json!({
             "prompt_tokens": 1000, "completion_tokens": 300,
@@ -527,6 +577,11 @@ mod tests {
             "prompt_tokens": 50, "completion_tokens": 5, "prompt_cache_hit_tokens": 40
         }));
         assert_eq!(ds.cache_read_tokens, 40);
+        let bedrock = usage_from(&json!({
+            "prompt_tokens": 2000, "completion_tokens": 10,
+            "prompt_tokens_details": { "cached_tokens": 0, "cache_write_tokens": 1500 }
+        }));
+        assert_eq!(bedrock.cache_write_tokens, 1500);
     }
 
     #[test]
