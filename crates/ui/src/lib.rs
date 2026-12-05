@@ -907,7 +907,10 @@ pub async fn build_kernel(
     // layer (config-driven; only augments error output) so it wraps the tool's own
     // result before checkpointing/approval.
     let hints_enabled = cfg.defaults.tool_hints.unwrap_or(true);
-    for t in tools::builtin() {
+    // Shared with `swarm` below, so a backgrounded swarm run and a backgrounded bash
+    // command show up together in one `task_list`, pollable through the same ids.
+    let bg_tasks = tools::Tasks::new();
+    for t in tools::builtin_with_tasks(bg_tasks.clone()) {
         if profile_tools.is_empty() || profile_tools.iter().any(|n| n == &t.spec().name) {
             let t = tools::Hinting::wrap(t, &cfg.hints, hints_enabled);
             // Checkpoint file-writing tools (undo), then gate on permission.
@@ -1164,6 +1167,7 @@ pub async fn build_kernel(
         tools: swarm_tools,
         system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
         max_concurrent: agent_concurrency,
+        tasks: bg_tasks,
     }));
 
     reg.add_tool(Arc::new(Agent {
@@ -1917,6 +1921,9 @@ pub struct Swarm {
     tools: Vec<Arc<dyn Tool>>,
     system_prompt: String,
     max_concurrent: usize,
+    /// Shared with `bash`'s background tasks, so a swarm shows up in `task_list`
+    /// and polls through the same `task_output`/`task_stop` the model already knows.
+    tasks: Arc<tools::Tasks>,
 }
 
 #[async_trait]
@@ -1924,11 +1931,18 @@ impl Tool for Swarm {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "swarm".into(),
-            description: "Run several subtasks IN PARALLEL as isolated sub-agents (each a fresh context, \
+            description: format!(
+                "Run several subtasks IN PARALLEL as isolated sub-agents (each a fresh context, \
 read-only tools), then aggregate. Pass `tasks` (array of self-contained subtasks) and optional \
 `synthesize` (bool) to merge them into one answer. Use for breadth: review/audit/research across many \
-files at once, beyond a single context."
-                .into(),
+files at once, beyond a single context. Returns IMMEDIATELY with a background task id - the agents \
+keep running after this call returns, so keep talking to the user rather than waiting idle; poll \
+`task_output` with that id (or `task_list`) when you actually need the results.\n\
+At most {} agent(s) run at once (this machine's configured budget). More tasks than that does not \
+run more in parallel - they queue in sequential batches of {}, so a `tasks` array far larger than {} \
+just makes the whole swarm take longer, not finish sooner. Keep the array close to that size.",
+                self.max_concurrent, self.max_concurrent, self.max_concurrent
+            ),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1943,7 +1957,7 @@ files at once, beyond a single context."
         ToolKind::Read
     }
     async fn call(&self, input: Value, ctx: &Ctx) -> CoreResult<ToolOutput> {
-        let tasks: Vec<String> = input
+        let subtasks: Vec<String> = input
             .get("tasks")
             .and_then(|v| v.as_array())
             .map(|a| {
@@ -1952,7 +1966,7 @@ files at once, beyond a single context."
                     .collect()
             })
             .unwrap_or_default();
-        if tasks.is_empty() {
+        if subtasks.is_empty() {
             return Ok(ToolOutput::error(
                 "swarmflow: 'tasks' must be a non-empty array of subtasks",
             ));
@@ -1962,65 +1976,92 @@ files at once, beyond a single context."
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        let mut results: Vec<(usize, String)> = Vec::new();
-        let mut base = 0usize;
-        for batch in tasks.chunks(self.max_concurrent.max(1)) {
-            let mut set = tokio::task::JoinSet::new();
-            for (i, task) in batch.iter().enumerate() {
-                let gi = base + i;
-                let (p, m, tls, sp, c, t) = (
-                    self.provider.clone(),
-                    self.model.clone(),
-                    self.tools.clone(),
-                    self.system_prompt.clone(),
-                    ctx.clone(),
-                    task.clone(),
-                );
-                let label = format!("swarm#{}", gi + 1);
-                set.spawn(async move {
-                    let r = run_sub_kernel(p, m, tls, sp, t, c, &label)
-                        .await
-                        .unwrap_or_else(|e| format!("[error: {e}]"));
-                    (gi, r)
-                });
-            }
-            while let Some(joined) = set.join_next().await {
-                if let Ok(pair) = joined {
-                    results.push(pair);
+        // Everything the batch needs, owned, so the work can run after this call
+        // returns - the turn ends here, freeing the kernel for the user's next
+        // prompt, instead of staying parked on `join_next().await` until every
+        // sub-agent finishes.
+        let (provider, model, tls, sp, max_concurrent, ctx_owned) = (
+            self.provider.clone(),
+            self.model.clone(),
+            self.tools.clone(),
+            self.system_prompt.clone(),
+            self.max_concurrent,
+            ctx.clone(),
+        );
+        let n = subtasks.len();
+        let work = async move {
+            let mut results: Vec<(usize, String)> = Vec::new();
+            let mut base = 0usize;
+            for batch in subtasks.chunks(max_concurrent.max(1)) {
+                let mut set = tokio::task::JoinSet::new();
+                for (i, task) in batch.iter().enumerate() {
+                    let gi = base + i;
+                    let (p, m, tls, sp, c, t) = (
+                        provider.clone(),
+                        model.clone(),
+                        tls.clone(),
+                        sp.clone(),
+                        ctx_owned.clone(),
+                        task.clone(),
+                    );
+                    let label = format!("swarm#{}", gi + 1);
+                    set.spawn(async move {
+                        let r = run_sub_kernel(p, m, tls, sp, t, c, &label)
+                            .await
+                            .unwrap_or_else(|e| format!("[error: {e}]"));
+                        (gi, r)
+                    });
                 }
+                while let Some(joined) = set.join_next().await {
+                    if let Ok(pair) = joined {
+                        results.push(pair);
+                    }
+                }
+                base += batch.len();
             }
-            base += batch.len();
-        }
-        results.sort_by_key(|(i, _)| *i);
-        let mut combined = String::new();
-        for (i, r) in &results {
-            combined.push_str(&format!(
-                "=== task {} ({}) ===\n{}\n\n",
-                i + 1,
-                tasks[*i],
-                r
-            ));
-        }
-        let combined = combined.trim_end().to_string();
+            results.sort_by_key(|(i, _)| *i);
+            let mut combined = String::new();
+            for (i, r) in &results {
+                combined.push_str(&format!(
+                    "=== task {} ({}) ===\n{}\n\n",
+                    i + 1,
+                    subtasks[*i],
+                    r
+                ));
+            }
+            let combined = combined.trim_end().to_string();
 
-        if synthesize {
-            let synth = format!("Synthesize these parallel sub-agent results into one coherent answer:\n\n{combined}");
-            return match run_sub_kernel(
-                self.provider.clone(),
-                self.model.clone(),
-                self.tools.clone(),
-                self.system_prompt.clone(),
-                synth,
-                ctx.clone(),
-                "swarm:synthesis",
-            )
-            .await
-            {
-                Ok(s) => Ok(ToolOutput::ok(s)),
-                Err(e) => Ok(ToolOutput::error(format!("swarmflow: synthesis: {e}"))),
-            };
-        }
-        Ok(ToolOutput::ok(combined))
+            if synthesize {
+                let synth = format!("Synthesize these parallel sub-agent results into one coherent answer:\n\n{combined}");
+                return match run_sub_kernel(
+                    provider,
+                    model,
+                    tls,
+                    sp,
+                    synth,
+                    ctx_owned,
+                    "swarm:synthesis",
+                )
+                .await
+                {
+                    Ok(s) => s,
+                    Err(e) => format!("swarmflow: synthesis: {e}"),
+                };
+            }
+            combined
+        };
+        let id = self.tasks.spawn_future(
+            format!(
+                "swarm: {n} task(s){}",
+                if synthesize { " + synthesis" } else { "" }
+            ),
+            work,
+        );
+        Ok(ToolOutput::ok(format!(
+            "started {n} agent(s) in the background as task {id}. They keep running after this \
+reply - continue the conversation; check `task_output {id}` (or `task_list`) when you actually \
+need the results, not before."
+        )))
     }
 }
 
@@ -2207,12 +2248,14 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn swarm_fans_out_tasks_and_aggregates() {
+        let bg_tasks = tools::Tasks::new();
         let s = Swarm {
             provider: Arc::new(StubVision),
             model: "m".into(),
             tools: vec![],
             system_prompt: "sp".into(),
             max_concurrent: 2,
+            tasks: bg_tasks.clone(),
         };
         assert!(
             s.call(json!({ "tasks": [] }), &Ctx::default())
@@ -2221,10 +2264,42 @@ mod tests {
                 .is_error,
             "empty tasks"
         );
-        let out = s
+        // The call returns immediately with a background id - it must NOT block on
+        // the agents finishing, or the whole point of detaching it is lost.
+        let reply = s
             .call(json!({ "tasks": ["a", "b", "c"] }), &Ctx::default())
             .await
             .unwrap();
+        assert!(!reply.is_error, "got {:?}", reply.content);
+        assert!(
+            reply.content.contains("background"),
+            "the reply has to say this keeps running, not that it finished: {:?}",
+            reply.content
+        );
+        let id: u64 = reply
+            .content
+            .split("task ")
+            .nth(1)
+            .and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|s| s.parse().ok())
+            .expect("reply must carry a task id to poll");
+
+        // Poll task_output the way the model would, instead of reaching into the
+        // registry directly - this is the real contract an agent relies on.
+        let poller = tools::TaskOutput::new(bg_tasks);
+        let out = async {
+            loop {
+                let o = poller
+                    .call(json!({ "id": id }), &Ctx::default())
+                    .await
+                    .unwrap();
+                if !o.content.contains("still running") {
+                    return o;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+        .await;
         assert!(!out.is_error, "got {:?}", out.content);
         for label in ["task 1", "task 2", "task 3"] {
             assert!(
@@ -2234,6 +2309,74 @@ mod tests {
             );
         }
         assert!(out.content.contains("SEEN"), "sub-agent result present");
+    }
+
+    #[test]
+    fn swarm_tells_the_model_its_real_concurrency_budget() {
+        // Without this the model has no signal that requesting far more tasks than
+        // the configured budget just queues them in slower sequential batches - it
+        // can only find out by over-asking and getting it wrong.
+        let s = Swarm {
+            provider: Arc::new(StubVision),
+            model: "m".into(),
+            tools: vec![],
+            system_prompt: "sp".into(),
+            max_concurrent: 3,
+            tasks: tools::Tasks::new(),
+        };
+        let desc = s.spec().description;
+        assert!(
+            desc.contains('3'),
+            "description must state the real configured limit: {desc:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bash_and_swarm_background_tasks_share_one_list() {
+        // The claim worth proving: they are the SAME registry, not two that happen
+        // to both exist. If a bash task and a swarm task land in one task_list call
+        // with distinct, non-colliding ids, that claim is real rather than asserted.
+        let shared = tools::Tasks::new();
+        let bash = tools::BashTool::new(shared.clone());
+        let swarm = Swarm {
+            provider: Arc::new(StubVision),
+            model: "m".into(),
+            tools: vec![],
+            system_prompt: "sp".into(),
+            max_concurrent: 2,
+            tasks: shared.clone(),
+        };
+
+        let bash_reply = bash
+            .call(
+                json!({ "command": "echo from-bash", "background": true }),
+                &Ctx::default(),
+            )
+            .await
+            .unwrap();
+        assert!(!bash_reply.is_error, "got {:?}", bash_reply.content);
+
+        let swarm_reply = swarm
+            .call(json!({ "tasks": ["x"] }), &Ctx::default())
+            .await
+            .unwrap();
+        assert!(!swarm_reply.is_error, "got {:?}", swarm_reply.content);
+
+        let listing = tools::TaskList::new(shared)
+            .call(json!({}), &Ctx::default())
+            .await
+            .unwrap();
+        assert!(
+            listing.content.contains("from-bash") || listing.content.lines().count() >= 2,
+            "expected both tasks listed together: {:?}",
+            listing.content
+        );
+        let ids: usize = listing.content.lines().count();
+        assert_eq!(
+            ids, 2,
+            "one shared list, two distinct tasks: {:?}",
+            listing.content
+        );
     }
 }
 

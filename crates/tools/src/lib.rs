@@ -1766,7 +1766,9 @@ enum EmptyCue {
     CloudLog,
 }
 
-/// Registry of background `bash` tasks. Shared by the `bash` + `task_*` tools.
+/// Registry of background tasks: `bash background:true` commands, and anything else
+/// (e.g. `swarm`) that returns immediately and lets its caller poll `task_output`/
+/// `task_list`/`task_stop` instead of blocking the turn until it finishes.
 #[derive(Default)]
 pub struct Tasks {
     next: AtomicU64,
@@ -1774,6 +1776,8 @@ pub struct Tasks {
 }
 
 struct BgTask {
+    /// Display label in `task_list` - the shell command for a bash task, or
+    /// whatever description the caller gave `spawn_future`.
     cmd: String,
     output: Arc<Mutex<String>>,
     done: Arc<AtomicBool>,
@@ -1783,6 +1787,33 @@ struct BgTask {
 impl Tasks {
     pub fn new() -> Arc<Self> {
         Arc::new(Tasks::default())
+    }
+
+    /// Spawn an arbitrary future detached, draining its final `String` into the same
+    /// registry `task_output`/`task_list`/`task_stop` already poll. Lets a tool other
+    /// than `bash` return immediately instead of blocking the whole turn on its work.
+    pub fn spawn_future<F>(&self, label: String, fut: F) -> u64
+    where
+        F: std::future::Future<Output = String> + Send + 'static,
+    {
+        let output = Arc::new(Mutex::new(String::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let (o, d) = (output.clone(), done.clone());
+        let handle = tokio::spawn(async move {
+            *o.lock().unwrap() = fut.await;
+            d.store(true, Ordering::SeqCst);
+        });
+        let id = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+        self.map.lock().unwrap().insert(
+            id,
+            BgTask {
+                cmd: label,
+                output,
+                done,
+                abort: handle.abort_handle(),
+            },
+        );
+        id
     }
 
     /// Spawn a command detached, draining its output into the registry; returns id.
@@ -1981,12 +2012,19 @@ optional `branch`); `remove` needs `path`. Useful to work on an isolated checkou
 pub struct TaskList {
     tasks: Arc<Tasks>,
 }
+impl TaskList {
+    pub fn new(tasks: Arc<Tasks>) -> Self {
+        TaskList { tasks }
+    }
+}
 #[async_trait]
 impl Tool for TaskList {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "task_list".into(),
-            description: "List background bash tasks and whether each is running or done.".into(),
+            description:
+                "List background tasks (bash, swarm, ...) and whether each is running or done."
+                    .into(),
             input_schema: json!({ "type": "object", "properties": {} }),
         }
     }
@@ -2014,6 +2052,11 @@ impl Tool for TaskList {
 /// Get a background task's output once it has finished.
 pub struct TaskOutput {
     tasks: Arc<Tasks>,
+}
+impl TaskOutput {
+    pub fn new(tasks: Arc<Tasks>) -> Self {
+        TaskOutput { tasks }
+    }
 }
 #[async_trait]
 impl Tool for TaskOutput {
@@ -3295,7 +3338,14 @@ impl Tool for ClosePage {
 }
 
 pub fn builtin() -> Vec<Arc<dyn Tool>> {
-    let tasks = Tasks::new();
+    builtin_with_tasks(Tasks::new())
+}
+
+/// Same as [`builtin`], but on the caller's own `Tasks` registry instead of a fresh
+/// one - so another tool built outside this list (e.g. `swarm`) can background work
+/// onto the same registry `task_output`/`task_list`/`task_stop` already poll, and the
+/// model sees one unified task list rather than two it can't tell apart.
+pub fn builtin_with_tasks(tasks: Arc<Tasks>) -> Vec<Arc<dyn Tool>> {
     let mut v: Vec<Arc<dyn Tool>> = vec![
         Arc::new(ReadFile),
         Arc::new(ListDir),
