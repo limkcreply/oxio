@@ -54,6 +54,7 @@ enum Cmd {
     Model { model: String },
     /// Serve this machine's sessions and approval prompts to a paired companion
     /// app on the same network. Prints a one-time pairing code.
+    #[command(hide = true)]
     Bridge {
         /// Address to bind. Default reaches other devices on your network; use
         /// 127.0.0.1 to keep it to this machine only.
