@@ -71,11 +71,27 @@ pub struct Config {
     pub hints: BTreeMap<String, String>,
 }
 
-/// USD per 1M tokens for a model (a `[pricing.<key>]` entry).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+/// USD per 1M tokens for a model (a `[pricing.<key>]` entry). A missing cache rate
+/// bills those tokens at `input`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct RateCfg {
     pub input: f64,
     pub output: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<f64>,
+    /// Per-request input size above which the `long_*` rates apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_context_threshold: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_input: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_output: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_cached_input: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_cache_write: Option<f64>,
 }
 
 /// A user shell hook: run `run` (via `sh -c`) when lifecycle event `on` fires.

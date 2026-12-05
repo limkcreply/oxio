@@ -352,9 +352,17 @@ fn function_call_from_item(item: &Value) -> Option<ToolCall> {
 }
 
 fn usage_from(u: &Value) -> Usage {
+    let n = |v: Option<&Value>| v.and_then(|x| x.as_u64()).unwrap_or(0);
     Usage {
-        input_tokens: u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
-        output_tokens: u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+        input_tokens: n(u.get("input_tokens")),
+        output_tokens: n(u.get("output_tokens")),
+        cache_read_tokens: n(u
+            .get("input_tokens_details")
+            .and_then(|d| d.get("cached_tokens"))),
+        cache_write_tokens: 0,
+        reasoning_tokens: n(u
+            .get("output_tokens_details")
+            .and_then(|d| d.get("reasoning_tokens"))),
     }
 }
 

@@ -203,13 +203,8 @@ impl Provider for ChatCompletionsAdapter {
                         Ok(v) => v,
                         Err(_) => continue,
                     };
-                    if let Some(u) = v.get("usage") {
-                        if let Some(p) = u.get("prompt_tokens").and_then(|x| x.as_u64()) {
-                            usage.input_tokens = p;
-                        }
-                        if let Some(c) = u.get("completion_tokens").and_then(|x| x.as_u64()) {
-                            usage.output_tokens = c;
-                        }
+                    if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+                        usage = usage_from(u);
                     }
                     let choice = match v.get("choices").and_then(|c| c.get(0)) {
                         Some(c) => c,
@@ -422,6 +417,24 @@ fn tool_to_oai(t: &ToolSpec) -> Value {
     })
 }
 
+/// DeepSeek reports cache hits as `prompt_cache_hit_tokens`.
+fn usage_from(u: &Value) -> Usage {
+    let n = |v: Option<&Value>| v.and_then(|x| x.as_u64()).unwrap_or(0);
+    let cached = u
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .or_else(|| u.get("prompt_cache_hit_tokens"));
+    Usage {
+        input_tokens: n(u.get("prompt_tokens")),
+        output_tokens: n(u.get("completion_tokens")),
+        cache_read_tokens: n(cached),
+        cache_write_tokens: 0,
+        reasoning_tokens: n(u
+            .get("completion_tokens_details")
+            .and_then(|d| d.get("reasoning_tokens"))),
+    }
+}
+
 fn parse_response(v: &Value) -> Result<Response> {
     let choice = v
         .get("choices")
@@ -476,17 +489,7 @@ fn parse_response(v: &Value) -> Result<Response> {
     if !tool_calls.is_empty() && stop == StopReason::EndTurn {
         stop = StopReason::ToolUse;
     }
-    let u = v.get("usage");
-    let usage = Usage {
-        input_tokens: u
-            .and_then(|u| u.get("prompt_tokens"))
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0),
-        output_tokens: u
-            .and_then(|u| u.get("completion_tokens"))
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0),
-    };
+    let usage = v.get("usage").map(usage_from).unwrap_or_default();
     let mut content = Vec::new();
     if !think.is_empty() {
         content.push(Content::Thinking { text: think });

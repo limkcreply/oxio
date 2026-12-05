@@ -1014,6 +1014,7 @@ struct App {
     ctx_window: Option<usize>,
     total_in: u64,
     total_out: u64,
+    cost: Option<f64>,
     // session-wide stats for the exit summary
     started: Instant,
     turns: u32,
@@ -1230,6 +1231,7 @@ pub async fn run_tui(
         ctx_window: compactor.context_window(),
         total_in: 0,
         total_out: 0,
+        cost: None,
         started: Instant::now(),
         turns: 0,
         tool_calls: 0,
@@ -1387,7 +1389,7 @@ fn print_exit_summary(app: &App) {
         return; // nothing happened - no noise on an immediate quit
     }
     let secs = app.started.elapsed().as_secs();
-    let cost = cost_usd(app.total_in, app.total_out, &app.pricing, &app.model);
+    let cost = app.cost;
     let (c0, c1) = if std::env::var_os("NO_COLOR").is_none() {
         ("\x1b[38;2;122;48;40m", "\x1b[0m") // terracotta #7A3028
     } else {
@@ -2519,6 +2521,9 @@ async fn event_loop(
                         // run tool calls / more model steps. Settling happens on done_rx.
                         app.total_in += usage.input_tokens;
                         app.total_out += usage.output_tokens;
+                        if let Some(c) = cost_usd(&usage, &app.pricing, &app.model) {
+                            app.cost = Some(app.cost.unwrap_or(0.0) + c);
+                        }
                         app.commit_stream();
                     }
                     _ => {}
@@ -3043,7 +3048,7 @@ fn status_line(app: &App) -> Line<'static> {
         None => "unset".to_string(),
     };
     // {cost} is a ready segment: "saved $x" when priced, else the token count.
-    let cost = match cost_usd(app.total_in, app.total_out, &app.pricing, &app.model) {
+    let cost = match app.cost {
         Some(v) => format!("{} ${v:.4}", app.cost_label),
         None => format!("{} tok", fmt_k(app.total_out)),
     };
@@ -3053,7 +3058,7 @@ fn status_line(app: &App) -> Line<'static> {
         let mustard = Color::Rgb(200, 160, 60);
         let purple = Color::Rgb(180, 120, 220);
         let sep = || Span::styled(" · ", App::dim());
-        let cost_span = match cost_usd(app.total_in, app.total_out, &app.pricing, &app.model) {
+        let cost_span = match app.cost {
             Some(v) => Span::styled(
                 format!("{} ${v:.4}", app.cost_label),
                 Style::default().fg(mustard),
