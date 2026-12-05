@@ -740,11 +740,17 @@ fn repo_label(cwd: &str) -> String {
 pub struct BridgeSink<S: StreamSink> {
     inner: S,
     bridge: Arc<Bridge>,
+    /// Tool calls announced this turn; argument deltas repeat the same id.
+    announced: Mutex<std::collections::HashSet<(String, String)>>,
 }
 
 impl<S: StreamSink> BridgeSink<S> {
     pub fn new(inner: S, bridge: Arc<Bridge>) -> Self {
-        Self { inner, bridge }
+        Self {
+            inner,
+            bridge,
+            announced: Mutex::new(std::collections::HashSet::new()),
+        }
     }
 }
 
@@ -764,8 +770,20 @@ impl<S: StreamSink> StreamSink for BridgeSink<S> {
                     json_str(text)
                 ),
             ),
-            StreamEvent::ToolCallDelta { name, .. } => self.bridge.publish("tool", &json_str(name)),
-            StreamEvent::Done { .. } => self.bridge.publish("done", "{}"),
+            StreamEvent::ToolCallDelta { id, name, .. } => {
+                let first = self
+                    .announced
+                    .lock()
+                    .unwrap()
+                    .insert((id.clone(), name.clone()));
+                if first {
+                    self.bridge.publish("tool", &json_str(name));
+                }
+            }
+            StreamEvent::Done { .. } => {
+                self.announced.lock().unwrap().clear();
+                self.bridge.publish("done", "{}");
+            }
         }
         self.inner.send(ev).await;
     }
