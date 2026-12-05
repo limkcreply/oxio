@@ -341,6 +341,12 @@ fn wrap_composer(
     (lines, caret.0, caret.1)
 }
 
+fn expand_pastes(text: &str, pastes: &[(String, String)]) -> String {
+    pastes.iter().fold(text.to_string(), |t, (marker, full)| {
+        t.replace(marker, full)
+    })
+}
+
 /// Whether a paste is large enough to collapse to a chip (vs insert inline).
 fn should_collapse_paste(s: &str) -> bool {
     s.lines().count().max(1) >= PASTE_COLLAPSE_LINES || s.len() >= PASTE_COLLAPSE_BYTES
@@ -1471,11 +1477,13 @@ async fn event_loop(
         tokio::sync::mpsc::UnboundedReceiver<StreamEvent>,
         CancellationToken,
     ) {
-        record_prompt(app, &text); // in-memory + cross-session recall (resets hist_idx)
-                                   // Editor selection (VS Code, etc.): pulled at submit by the caller and passed in. Shown as
-                                   // a chip and added to the model context. The `❯ {text}` echo stays clean; only turn_text
-                                   // carries the code.
-                                   // Blank above the prompt (top space) and below it (bottom space).
+        // History gets the pasted content, not the chip: a recalled chip has nothing behind it.
+        let recalled = expand_pastes(&text, &app.pending_pastes);
+        record_prompt(app, &recalled); // in-memory + cross-session recall (resets hist_idx)
+                                       // Editor selection (VS Code, etc.): pulled at submit by the caller and passed in. Shown as
+                                       // a chip and added to the model context. The `❯ {text}` echo stays clean; only turn_text
+                                       // carries the code.
+                                       // Blank above the prompt (top space) and below it (bottom space).
         app.push(String::new(), Style::default());
         app.push(format!("❯ {text}"), user_hl());
         if let Some(sel) = &selection {
@@ -1489,9 +1497,8 @@ async fn event_loop(
         }
         // Expand collapsed-paste chips back to full text for the MODEL; the transcript echo
         // (`❯ {text}`) keeps the compact `[pasted #N +M lines]` chip, so the screen stays clean.
-        for (marker, full) in app.pending_pastes.drain(..) {
-            turn_text = turn_text.replace(&marker, &full);
-        }
+        turn_text = expand_pastes(&turn_text, &app.pending_pastes);
+        app.pending_pastes.clear();
         // Agentic file intake: if the whole message is a file path (drag-drop often arrives
         // as typed text, so it misses the paste-time image capture), ACT on it - don't make
         // the model ask "shall I open this?". Image → vision route (below); pdf/docx/xlsx →
@@ -1866,10 +1873,8 @@ async fn event_loop(
                                     // ↑ brings it back - a cleared paste/prompt is recoverable,
                                     // never lost (matches Claude). Expand any paste chips so the
                                     // recalled text is the full original, not the `[pasted]` marker.
-                                    let mut draft = std::mem::take(&mut app.input);
-                                    for (marker, full) in &app.pending_pastes {
-                                        draft = draft.replace(marker, full);
-                                    }
+                                    let draft =
+                                        expand_pastes(&std::mem::take(&mut app.input), &app.pending_pastes);
                                     record_prompt(app, draft.trim());
                                     app.cursor = 0;
                                     app.draft = None;
@@ -3256,7 +3261,7 @@ mod tests {
         let full = "line1\nline2\nline3\nline4\nline5\nline6";
         let marker = "[pasted #1 +6 lines]";
         let composer = format!("check this {marker} please");
-        let expanded = composer.replace(marker, full);
+        let expanded = super::expand_pastes(&composer, &[(marker.to_string(), full.to_string())]);
         assert!(expanded.contains("line6") && !expanded.contains("[pasted #1"));
     }
 
