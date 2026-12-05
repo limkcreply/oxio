@@ -115,6 +115,15 @@ impl Bridge {
         })
     }
 
+    pub fn paired_count(&self) -> usize {
+        self.tokens.lock().unwrap().len()
+    }
+
+    /// When the token store was last written, which is the last pairing.
+    pub fn last_paired() -> Option<std::time::SystemTime> {
+        std::fs::metadata(tokens_path()).ok()?.modified().ok()
+    }
+
     /// Forget every paired device. This is the real revoke: a client clearing
     /// its own copy only stops that client from using it.
     pub fn revoke_all(&self) {
