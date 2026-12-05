@@ -352,9 +352,17 @@ fn function_call_from_item(item: &Value) -> Option<ToolCall> {
 }
 
 fn usage_from(u: &Value) -> Usage {
+    let n = |v: Option<&Value>| v.and_then(|x| x.as_u64()).unwrap_or(0);
     Usage {
-        input_tokens: u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
-        output_tokens: u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
+        input_tokens: n(u.get("input_tokens")),
+        output_tokens: n(u.get("output_tokens")),
+        cache_read_tokens: n(u
+            .get("input_tokens_details")
+            .and_then(|d| d.get("cached_tokens"))),
+        cache_write_tokens: 0,
+        reasoning_tokens: n(u
+            .get("output_tokens_details")
+            .and_then(|d| d.get("reasoning_tokens"))),
     }
 }
 
@@ -429,6 +437,17 @@ fn parse_response(v: &Value) -> Result<Response> {
 mod tests {
     use super::*;
     use oxio_core::Params;
+
+    #[test]
+    fn usage_reads_cached_and_reasoning_subsets() {
+        let u = usage_from(&json!({
+            "input_tokens": 1000, "output_tokens": 300,
+            "input_tokens_details": { "cached_tokens": 900 },
+            "output_tokens_details": { "reasoning_tokens": 250 }
+        }));
+        assert_eq!((u.input_tokens, u.cache_read_tokens), (1000, 900));
+        assert_eq!((u.output_tokens, u.reasoning_tokens), (300, 250));
+    }
 
     fn req(messages: Vec<Message>, tools: Vec<ToolSpec>) -> Request {
         Request {

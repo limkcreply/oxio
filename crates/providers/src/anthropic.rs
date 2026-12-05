@@ -193,9 +193,7 @@ impl Provider for AnthropicAdapter {
                     match v.get("type").and_then(|x| x.as_str()).unwrap_or("") {
                         "message_start" => {
                             if let Some(u) = v.get("message").and_then(|m| m.get("usage")) {
-                                if let Some(i) = u.get("input_tokens").and_then(|x| x.as_u64()) {
-                                    usage.input_tokens = i;
-                                }
+                                usage = usage_from(u);
                             }
                         }
                         "content_block_start" => {
@@ -244,8 +242,14 @@ impl Provider for AnthropicAdapter {
                             if let Some(sr) = v.get("delta").and_then(|d| d.get("stop_reason")).and_then(|x| x.as_str()) {
                                 stop = map_stop(sr);
                             }
-                            if let Some(o) = v.get("usage").and_then(|u| u.get("output_tokens")).and_then(|x| x.as_u64()) {
-                                usage.output_tokens = o;
+                            if let Some(u) = v.get("usage") {
+                                if u.get("input_tokens").is_some() {
+                                    let out = usage.output_tokens;
+                                    usage = usage_from(u);
+                                    usage.output_tokens = usage.output_tokens.max(out);
+                                } else if let Some(o) = u.get("output_tokens").and_then(|x| x.as_u64()) {
+                                    usage.output_tokens = o;
+                                }
                             }
                         }
                         "message_stop" => break,
@@ -382,6 +386,22 @@ fn tool_to_anthropic(t: &ToolSpec) -> Value {
 
 /// Parse a non-streaming `/messages` result: `content` is a block array of
 /// `text` / `tool_use`; `usage` holds token counts; `stop_reason` the finish.
+/// Anthropic's `input_tokens` excludes cache reads and writes.
+fn usage_from(u: &Value) -> Usage {
+    let n = |k: &str| u.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+    let (read, write) = (
+        n("cache_read_input_tokens"),
+        n("cache_creation_input_tokens"),
+    );
+    Usage {
+        input_tokens: n("input_tokens") + read + write,
+        output_tokens: n("output_tokens"),
+        cache_read_tokens: read,
+        cache_write_tokens: write,
+        reasoning_tokens: 0,
+    }
+}
+
 fn parse_response(v: &Value) -> Result<Response> {
     let content_blocks = v
         .get("content")
@@ -427,13 +447,7 @@ fn parse_response(v: &Value) -> Result<Response> {
         .and_then(|x| x.as_str())
         .map(map_stop)
         .unwrap_or(StopReason::EndTurn);
-    let usage = v
-        .get("usage")
-        .map(|u| Usage {
-            input_tokens: u.get("input_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
-            output_tokens: u.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
-        })
-        .unwrap_or_default();
+    let usage = v.get("usage").map(usage_from).unwrap_or_default();
     let mut content = Vec::new();
     if !think.is_empty() {
         content.push(Content::Thinking { text: think });
@@ -458,6 +472,17 @@ fn parse_response(v: &Value) -> Result<Response> {
 mod tests {
     use super::*;
     use oxio_core::Params;
+
+    #[test]
+    fn usage_folds_cache_into_input() {
+        let u = usage_from(&json!({
+            "input_tokens": 100, "output_tokens": 40,
+            "cache_read_input_tokens": 5000, "cache_creation_input_tokens": 900
+        }));
+        assert_eq!(u.input_tokens, 6000);
+        assert_eq!((u.cache_read_tokens, u.cache_write_tokens), (5000, 900));
+        assert_eq!(u.output_tokens, 40);
+    }
 
     fn req(messages: Vec<Message>, tools: Vec<ToolSpec>) -> Request {
         Request {

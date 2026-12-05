@@ -42,6 +42,7 @@ impl Provider for StubProvider {
                 usage: Usage {
                     input_tokens: 10,
                     output_tokens: 5,
+                    ..Default::default()
                 },
                 stop_reason: StopReason::EndTurn,
             })
@@ -63,6 +64,7 @@ impl Provider for StubProvider {
                 usage: Usage {
                     input_tokens: 8,
                     output_tokens: 4,
+                    ..Default::default()
                 },
                 stop_reason: StopReason::ToolUse,
             })

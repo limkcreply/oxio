@@ -2163,14 +2163,129 @@ mod tests {
             RateCfg {
                 input: 0.10,
                 output: 0.30,
+                ..Default::default()
             },
         );
+        let u = |i, o| oxio_core::Usage {
+            input_tokens: i,
+            output_tokens: o,
+            ..Default::default()
+        };
         // Priced model: 1M in + 1M out at gemma rate = $0.40.
-        let c = cost_usd(1_000_000, 1_000_000, &p, "gemma-3-27b").expect("priced");
+        let c = cost_usd(&u(1_000_000, 1_000_000), &p, "gemma-3-27b").expect("priced");
         assert!((c - 0.40).abs() < 1e-9, "got {c}");
         // Unpriced model → None (no fabricated figure), and empty config → None.
-        assert!(cost_usd(1_000_000, 0, &p, "some-unknown-model").is_none());
-        assert!(cost_usd(1_000_000, 0, &BTreeMap::new(), "gemma-3").is_none());
+        assert!(cost_usd(&u(1_000_000, 0), &p, "some-unknown-model").is_none());
+        assert!(cost_usd(&u(1_000_000, 0), &BTreeMap::new(), "gemma-3").is_none());
+    }
+
+    fn priced(key: &str, r: RateCfg) -> BTreeMap<String, RateCfg> {
+        BTreeMap::from([(key.to_string(), r)])
+    }
+
+    #[test]
+    fn cached_input_is_billed_at_the_cache_rate() {
+        let p = priced(
+            "ergo",
+            RateCfg {
+                input: 1.0,
+                output: 3.0,
+                cached_input: Some(0.03),
+                ..Default::default()
+            },
+        );
+        let u = oxio_core::Usage {
+            input_tokens: 46_000_000,
+            output_tokens: 1_000_000,
+            cache_read_tokens: 45_000_000,
+            ..Default::default()
+        };
+        let c = cost_usd(&u, &p, "ergo").unwrap();
+        assert!((c - 5.35).abs() < 1e-9, "got {c}");
+    }
+
+    #[test]
+    fn missing_cache_rate_bills_at_input_rate() {
+        let p = priced(
+            "m",
+            RateCfg {
+                input: 2.0,
+                output: 0.0,
+                ..Default::default()
+            },
+        );
+        let u = oxio_core::Usage {
+            input_tokens: 1_000_000,
+            cache_read_tokens: 600_000,
+            cache_write_tokens: 400_000,
+            ..Default::default()
+        };
+        assert!((cost_usd(&u, &p, "m").unwrap() - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cache_writes_have_their_own_rate() {
+        let p = priced(
+            "m",
+            RateCfg {
+                input: 3.0,
+                output: 0.0,
+                cached_input: Some(0.30),
+                cache_write: Some(3.75),
+                ..Default::default()
+            },
+        );
+        let u = oxio_core::Usage {
+            input_tokens: 3_000_000,
+            cache_read_tokens: 1_000_000,
+            cache_write_tokens: 1_000_000,
+            ..Default::default()
+        };
+        assert!((cost_usd(&u, &p, "m").unwrap() - 7.05).abs() < 1e-9);
+    }
+
+    #[test]
+    fn long_context_tier_applies_above_the_threshold_only() {
+        let p = priced(
+            "m",
+            RateCfg {
+                input: 10.0,
+                output: 50.0,
+                long_context_threshold: Some(272_000),
+                long_input: Some(20.0),
+                long_output: Some(75.0),
+                ..Default::default()
+            },
+        );
+        let at = |i| oxio_core::Usage {
+            input_tokens: i,
+            output_tokens: 1_000,
+            ..Default::default()
+        };
+        let short = cost_usd(&at(272_000), &p, "m").unwrap();
+        assert!((short - (272_000.0 * 10.0 + 1_000.0 * 50.0) / 1e6).abs() < 1e-9);
+        let long = cost_usd(&at(272_001), &p, "m").unwrap();
+        assert!((long - (272_001.0 * 20.0 + 1_000.0 * 75.0) / 1e6).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cache_larger_than_input_is_clamped() {
+        let p = priced(
+            "m",
+            RateCfg {
+                input: 1.0,
+                output: 0.0,
+                cached_input: Some(0.1),
+                ..Default::default()
+            },
+        );
+        let u = oxio_core::Usage {
+            input_tokens: 100,
+            cache_read_tokens: 500,
+            ..Default::default()
+        };
+        let c = cost_usd(&u, &p, "m").unwrap();
+        assert!(c >= 0.0 && (c - 100.0 * 0.1 / 1e6).abs() < 1e-12, "got {c}");
     }
 
     #[tokio::test]
@@ -2438,23 +2553,45 @@ fn print_banner(provider: &str, model: &str, profile: &str, resumed: usize) {
 /// `[pricing.*]` config (key = a substring of the model name). Pricing is a config
 /// layer, NOT hardcoded - models and prices churn, and a stale baked-in number is
 /// worse than none. `None` = unpriced → we show no dollar figure, never a fabricated one.
-fn model_rate(pricing: &BTreeMap<String, RateCfg>, model: &str) -> Option<(f64, f64)> {
+fn model_rate<'a>(pricing: &'a BTreeMap<String, RateCfg>, model: &str) -> Option<&'a RateCfg> {
     let m = model.to_lowercase();
     pricing
         .iter()
         .find(|(k, _)| !k.is_empty() && m.contains(&k.to_lowercase()))
-        .map(|(_, r)| (r.input, r.output))
+        .map(|(_, r)| r)
 }
 
-/// USD for the token counts, or `None` if the model has no configured price.
-fn cost_usd(
-    input_tok: u64,
-    output_tok: u64,
+/// USD for one model call, or `None` if the model has no configured price. Per call
+/// because a long-context tier depends on that request's own input size.
+pub(crate) fn cost_usd(
+    u: &oxio_core::Usage,
     pricing: &BTreeMap<String, RateCfg>,
     model: &str,
 ) -> Option<f64> {
-    let (ri, ro) = model_rate(pricing, model)?;
-    Some((input_tok as f64 * ri + output_tok as f64 * ro) / 1_000_000.0)
+    let r = model_rate(pricing, model)?;
+    let long = r.long_context_threshold.is_some_and(|t| u.input_tokens > t);
+    let pick = |long_rate: Option<f64>, base: f64| {
+        if long {
+            long_rate.unwrap_or(base)
+        } else {
+            base
+        }
+    };
+    let input = pick(r.long_input, r.input);
+    let output = pick(r.long_output, r.output);
+    let cached = pick(r.long_cached_input, r.cached_input.unwrap_or(r.input));
+    let write = pick(r.long_cache_write, r.cache_write.unwrap_or(r.input));
+    let cache = (u.cache_read_tokens + u.cache_write_tokens).min(u.input_tokens);
+    let read = u.cache_read_tokens.min(cache);
+    let written = cache - read;
+    let fresh = u.input_tokens - cache;
+    Some(
+        (fresh as f64 * input
+            + read as f64 * cached
+            + written as f64 * write
+            + u.output_tokens as f64 * output)
+            / 1_000_000.0,
+    )
 }
 
 async fn provider_from(name: &str, pc: &ProviderCfg) -> anyhow::Result<Arc<dyn Provider>> {
@@ -2518,6 +2655,27 @@ async fn provider_from(name: &str, pc: &ProviderCfg) -> anyhow::Result<Arc<dyn P
                 reasoning_effort: pc.reasoning_effort.clone(),
             }),
         )),
+    }
+}
+
+/// Prices each model call as its `Done` passes through.
+struct MeterSink<'a, S: StreamSink> {
+    inner: &'a S,
+    pricing: &'a BTreeMap<String, RateCfg>,
+    model: &'a str,
+    cost: std::sync::Mutex<Option<f64>>,
+}
+
+#[async_trait]
+impl<S: StreamSink> StreamSink for MeterSink<'_, S> {
+    async fn send(&self, ev: StreamEvent) {
+        if let StreamEvent::Done { usage, .. } = &ev {
+            if let Some(c) = cost_usd(usage, self.pricing, self.model) {
+                let mut total = self.cost.lock().unwrap();
+                *total = Some(total.unwrap_or(0.0) + c);
+            }
+        }
+        self.inner.send(ev).await;
     }
 }
 
@@ -3116,7 +3274,7 @@ pub async fn repl(
     } else {
         "cost"
     };
-    let (mut total_in, mut total_out) = (0u64, 0u64);
+    let mut session_cost: Option<f64> = None;
 
     loop {
         match editor.read_line(&prompt) {
@@ -3210,20 +3368,25 @@ pub async fn repl(
                         token.cancel();
                     }
                 });
-                match kernel.run_turn(&turn_prompt, &ctx, &StdoutSink).await {
-                    Ok(outcome) => {
-                        total_in += outcome.usage.input_tokens;
-                        total_out += outcome.usage.output_tokens;
-                        println!();
-                    }
+                let meter = MeterSink {
+                    inner: &StdoutSink,
+                    pricing: &cfg.pricing,
+                    model: &cost_model,
+                    cost: std::sync::Mutex::new(None),
+                };
+                match kernel.run_turn(&turn_prompt, &ctx, &meter).await {
+                    Ok(_) => println!(),
                     Err(e) => println!("\n[{e}]"),
                 }
                 canceller.abort();
+                if let Some(c) = meter.cost.into_inner().unwrap() {
+                    session_cost = Some(session_cost.unwrap_or(0.0) + c);
+                }
                 // Live status: window fill, plus running cost when the model is priced
                 // in config (unpriced → tokens only, never a fabricated dollar figure).
                 let used = context::estimate_tokens(&session.snapshot());
                 let ctx_line = ctx_status(used, compactor.context_window());
-                let full = match cost_usd(total_in, total_out, &cfg.pricing, &cost_model) {
+                let full = match session_cost {
                     Some(usd) => format!("ctx {ctx_line} · {cost_label} ${usd:.4}"),
                     None => format!("ctx {ctx_line}"),
                 };

@@ -203,13 +203,8 @@ impl Provider for ChatCompletionsAdapter {
                         Ok(v) => v,
                         Err(_) => continue,
                     };
-                    if let Some(u) = v.get("usage") {
-                        if let Some(p) = u.get("prompt_tokens").and_then(|x| x.as_u64()) {
-                            usage.input_tokens = p;
-                        }
-                        if let Some(c) = u.get("completion_tokens").and_then(|x| x.as_u64()) {
-                            usage.output_tokens = c;
-                        }
+                    if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+                        usage = usage_from(u);
                     }
                     let choice = match v.get("choices").and_then(|c| c.get(0)) {
                         Some(c) => c,
@@ -422,6 +417,24 @@ fn tool_to_oai(t: &ToolSpec) -> Value {
     })
 }
 
+/// DeepSeek reports cache hits as `prompt_cache_hit_tokens`.
+fn usage_from(u: &Value) -> Usage {
+    let n = |v: Option<&Value>| v.and_then(|x| x.as_u64()).unwrap_or(0);
+    let cached = u
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .or_else(|| u.get("prompt_cache_hit_tokens"));
+    Usage {
+        input_tokens: n(u.get("prompt_tokens")),
+        output_tokens: n(u.get("completion_tokens")),
+        cache_read_tokens: n(cached),
+        cache_write_tokens: 0,
+        reasoning_tokens: n(u
+            .get("completion_tokens_details")
+            .and_then(|d| d.get("reasoning_tokens"))),
+    }
+}
+
 fn parse_response(v: &Value) -> Result<Response> {
     let choice = v
         .get("choices")
@@ -476,17 +489,7 @@ fn parse_response(v: &Value) -> Result<Response> {
     if !tool_calls.is_empty() && stop == StopReason::EndTurn {
         stop = StopReason::ToolUse;
     }
-    let u = v.get("usage");
-    let usage = Usage {
-        input_tokens: u
-            .and_then(|u| u.get("prompt_tokens"))
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0),
-        output_tokens: u
-            .and_then(|u| u.get("completion_tokens"))
-            .and_then(|x| x.as_u64())
-            .unwrap_or(0),
-    };
+    let usage = v.get("usage").map(usage_from).unwrap_or_default();
     let mut content = Vec::new();
     if !think.is_empty() {
         content.push(Content::Thinking { text: think });
@@ -510,6 +513,21 @@ fn parse_response(v: &Value) -> Result<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_reads_cached_and_reasoning_subsets() {
+        let u = usage_from(&json!({
+            "prompt_tokens": 1000, "completion_tokens": 300,
+            "prompt_tokens_details": { "cached_tokens": 800 },
+            "completion_tokens_details": { "reasoning_tokens": 200 }
+        }));
+        assert_eq!((u.input_tokens, u.cache_read_tokens), (1000, 800));
+        assert_eq!((u.output_tokens, u.reasoning_tokens), (300, 200));
+        let ds = usage_from(&json!({
+            "prompt_tokens": 50, "completion_tokens": 5, "prompt_cache_hit_tokens": 40
+        }));
+        assert_eq!(ds.cache_read_tokens, 40);
+    }
 
     #[test]
     fn maps_tool_result_message() {
