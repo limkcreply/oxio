@@ -740,11 +740,17 @@ fn repo_label(cwd: &str) -> String {
 pub struct BridgeSink<S: StreamSink> {
     inner: S,
     bridge: Arc<Bridge>,
+    /// Tool calls announced this turn; argument deltas repeat the same id.
+    announced: Mutex<std::collections::HashSet<(String, String)>>,
 }
 
 impl<S: StreamSink> BridgeSink<S> {
     pub fn new(inner: S, bridge: Arc<Bridge>) -> Self {
-        Self { inner, bridge }
+        Self {
+            inner,
+            bridge,
+            announced: Mutex::new(std::collections::HashSet::new()),
+        }
     }
 }
 
@@ -764,8 +770,20 @@ impl<S: StreamSink> StreamSink for BridgeSink<S> {
                     json_str(text)
                 ),
             ),
-            StreamEvent::ToolCallDelta { name, .. } => self.bridge.publish("tool", &json_str(name)),
-            StreamEvent::Done { .. } => self.bridge.publish("done", "{}"),
+            StreamEvent::ToolCallDelta { id, name, .. } => {
+                let first = self
+                    .announced
+                    .lock()
+                    .unwrap()
+                    .insert((id.clone(), name.clone()));
+                if first {
+                    self.bridge.publish("tool", &json_str(name));
+                }
+            }
+            StreamEvent::Done { .. } => {
+                self.announced.lock().unwrap().clear();
+                self.bridge.publish("done", "{}");
+            }
         }
         self.inner.send(ev).await;
     }
@@ -857,6 +875,33 @@ mod tests {
     fn repo_label_of_a_non_repo_is_empty() {
         assert_eq!(repo_label(""), "");
         assert_eq!(repo_label("/"), "");
+    }
+
+    #[tokio::test]
+    async fn one_tool_call_is_announced_once() {
+        isolate();
+        let b = Bridge::new();
+        let mut rx = b.events.subscribe();
+        let sink = BridgeSink::new(oxio_core::NullSink, b.clone());
+        let delta = |id: &str, name: &str| StreamEvent::ToolCallDelta {
+            id: id.into(),
+            name: name.into(),
+            arguments_delta: "{\"pa".into(),
+        };
+        for _ in 0..5 {
+            sink.send(delta("call_1", "read_file")).await;
+        }
+        sink.send(delta("call_2", "grep")).await;
+        sink.send(delta("call_2", "grep")).await;
+
+        let mut tools = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if ev.starts_with("event: tool\n") {
+                tools.push(ev);
+            }
+        }
+        assert_eq!(tools.len(), 2, "got {tools:?}");
+        assert!(tools[0].contains("read_file") && tools[1].contains("grep"));
     }
 
     #[test]
