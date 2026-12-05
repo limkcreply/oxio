@@ -907,7 +907,10 @@ pub async fn build_kernel(
     // layer (config-driven; only augments error output) so it wraps the tool's own
     // result before checkpointing/approval.
     let hints_enabled = cfg.defaults.tool_hints.unwrap_or(true);
-    for t in tools::builtin() {
+    // Shared with `swarm` below, so a backgrounded swarm run and a backgrounded bash
+    // command show up together in one `task_list`, pollable through the same ids.
+    let bg_tasks = tools::Tasks::new();
+    for t in tools::builtin_with_tasks(bg_tasks.clone()) {
         if profile_tools.is_empty() || profile_tools.iter().any(|n| n == &t.spec().name) {
             let t = tools::Hinting::wrap(t, &cfg.hints, hints_enabled);
             // Checkpoint file-writing tools (undo), then gate on permission.
@@ -1164,6 +1167,7 @@ pub async fn build_kernel(
         tools: swarm_tools,
         system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
         max_concurrent: agent_concurrency,
+        tasks: bg_tasks,
     }));
 
     reg.add_tool(Arc::new(Agent {
@@ -1917,6 +1921,9 @@ pub struct Swarm {
     tools: Vec<Arc<dyn Tool>>,
     system_prompt: String,
     max_concurrent: usize,
+    /// Shared with `bash`'s background tasks, so a swarm shows up in `task_list`
+    /// and polls through the same `task_output`/`task_stop` the model already knows.
+    tasks: Arc<tools::Tasks>,
 }
 
 #[async_trait]
@@ -1924,11 +1931,18 @@ impl Tool for Swarm {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "swarm".into(),
-            description: "Run several subtasks IN PARALLEL as isolated sub-agents (each a fresh context, \
+            description: format!(
+                "Run several subtasks IN PARALLEL as isolated sub-agents (each a fresh context, \
 read-only tools), then aggregate. Pass `tasks` (array of self-contained subtasks) and optional \
 `synthesize` (bool) to merge them into one answer. Use for breadth: review/audit/research across many \
-files at once, beyond a single context."
-                .into(),
+files at once, beyond a single context. Returns IMMEDIATELY with a background task id - the agents \
+keep running after this call returns, so keep talking to the user rather than waiting idle; poll \
+`task_output` with that id (or `task_list`) when you actually need the results.\n\
+At most {} agent(s) run at once (this machine's configured budget). More tasks than that does not \
+run more in parallel - they queue in sequential batches of {}, so a `tasks` array far larger than {} \
+just makes the whole swarm take longer, not finish sooner. Keep the array close to that size.",
+                self.max_concurrent, self.max_concurrent, self.max_concurrent
+            ),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1943,7 +1957,7 @@ files at once, beyond a single context."
         ToolKind::Read
     }
     async fn call(&self, input: Value, ctx: &Ctx) -> CoreResult<ToolOutput> {
-        let tasks: Vec<String> = input
+        let subtasks: Vec<String> = input
             .get("tasks")
             .and_then(|v| v.as_array())
             .map(|a| {
@@ -1952,7 +1966,7 @@ files at once, beyond a single context."
                     .collect()
             })
             .unwrap_or_default();
-        if tasks.is_empty() {
+        if subtasks.is_empty() {
             return Ok(ToolOutput::error(
                 "swarmflow: 'tasks' must be a non-empty array of subtasks",
             ));
@@ -1962,65 +1976,92 @@ files at once, beyond a single context."
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        let mut results: Vec<(usize, String)> = Vec::new();
-        let mut base = 0usize;
-        for batch in tasks.chunks(self.max_concurrent.max(1)) {
-            let mut set = tokio::task::JoinSet::new();
-            for (i, task) in batch.iter().enumerate() {
-                let gi = base + i;
-                let (p, m, tls, sp, c, t) = (
-                    self.provider.clone(),
-                    self.model.clone(),
-                    self.tools.clone(),
-                    self.system_prompt.clone(),
-                    ctx.clone(),
-                    task.clone(),
-                );
-                let label = format!("swarm#{}", gi + 1);
-                set.spawn(async move {
-                    let r = run_sub_kernel(p, m, tls, sp, t, c, &label)
-                        .await
-                        .unwrap_or_else(|e| format!("[error: {e}]"));
-                    (gi, r)
-                });
-            }
-            while let Some(joined) = set.join_next().await {
-                if let Ok(pair) = joined {
-                    results.push(pair);
+        // Everything the batch needs, owned, so the work can run after this call
+        // returns - the turn ends here, freeing the kernel for the user's next
+        // prompt, instead of staying parked on `join_next().await` until every
+        // sub-agent finishes.
+        let (provider, model, tls, sp, max_concurrent, ctx_owned) = (
+            self.provider.clone(),
+            self.model.clone(),
+            self.tools.clone(),
+            self.system_prompt.clone(),
+            self.max_concurrent,
+            ctx.clone(),
+        );
+        let n = subtasks.len();
+        let work = async move {
+            let mut results: Vec<(usize, String)> = Vec::new();
+            let mut base = 0usize;
+            for batch in subtasks.chunks(max_concurrent.max(1)) {
+                let mut set = tokio::task::JoinSet::new();
+                for (i, task) in batch.iter().enumerate() {
+                    let gi = base + i;
+                    let (p, m, tls, sp, c, t) = (
+                        provider.clone(),
+                        model.clone(),
+                        tls.clone(),
+                        sp.clone(),
+                        ctx_owned.clone(),
+                        task.clone(),
+                    );
+                    let label = format!("swarm#{}", gi + 1);
+                    set.spawn(async move {
+                        let r = run_sub_kernel(p, m, tls, sp, t, c, &label)
+                            .await
+                            .unwrap_or_else(|e| format!("[error: {e}]"));
+                        (gi, r)
+                    });
                 }
+                while let Some(joined) = set.join_next().await {
+                    if let Ok(pair) = joined {
+                        results.push(pair);
+                    }
+                }
+                base += batch.len();
             }
-            base += batch.len();
-        }
-        results.sort_by_key(|(i, _)| *i);
-        let mut combined = String::new();
-        for (i, r) in &results {
-            combined.push_str(&format!(
-                "=== task {} ({}) ===\n{}\n\n",
-                i + 1,
-                tasks[*i],
-                r
-            ));
-        }
-        let combined = combined.trim_end().to_string();
+            results.sort_by_key(|(i, _)| *i);
+            let mut combined = String::new();
+            for (i, r) in &results {
+                combined.push_str(&format!(
+                    "=== task {} ({}) ===\n{}\n\n",
+                    i + 1,
+                    subtasks[*i],
+                    r
+                ));
+            }
+            let combined = combined.trim_end().to_string();
 
-        if synthesize {
-            let synth = format!("Synthesize these parallel sub-agent results into one coherent answer:\n\n{combined}");
-            return match run_sub_kernel(
-                self.provider.clone(),
-                self.model.clone(),
-                self.tools.clone(),
-                self.system_prompt.clone(),
-                synth,
-                ctx.clone(),
-                "swarm:synthesis",
-            )
-            .await
-            {
-                Ok(s) => Ok(ToolOutput::ok(s)),
-                Err(e) => Ok(ToolOutput::error(format!("swarmflow: synthesis: {e}"))),
-            };
-        }
-        Ok(ToolOutput::ok(combined))
+            if synthesize {
+                let synth = format!("Synthesize these parallel sub-agent results into one coherent answer:\n\n{combined}");
+                return match run_sub_kernel(
+                    provider,
+                    model,
+                    tls,
+                    sp,
+                    synth,
+                    ctx_owned,
+                    "swarm:synthesis",
+                )
+                .await
+                {
+                    Ok(s) => s,
+                    Err(e) => format!("swarmflow: synthesis: {e}"),
+                };
+            }
+            combined
+        };
+        let id = self.tasks.spawn_future(
+            format!(
+                "swarm: {n} task(s){}",
+                if synthesize { " + synthesis" } else { "" }
+            ),
+            work,
+        );
+        Ok(ToolOutput::ok(format!(
+            "started {n} agent(s) in the background as task {id}. They keep running after this \
+reply - continue the conversation; check `task_output {id}` (or `task_list`) when you actually \
+need the results, not before."
+        )))
     }
 }
 
