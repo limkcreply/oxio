@@ -299,7 +299,7 @@ pub struct ProviderCfg {
 /// Per-model attributes (`[models.<id>]`), merged in by the active model id. These
 /// belong to the MODEL, not the machine: one endpoint can serve models with
 /// different context windows and capabilities. Any field unset falls back to the
-/// provider-level value, then a safe default.
+/// provider-level value.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelCfg {
     /// Context window in tokens; drives compaction's 90% trigger. Overrides the
