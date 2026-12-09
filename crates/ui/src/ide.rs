@@ -80,6 +80,9 @@ fn port_from_file() -> Option<u16> {
     newest.map(|(_, p)| p)
 }
 
+/// Rust spawns only `.exe` by bare name on Windows, and the VS Code CLI there is `code.cmd`.
+const CODE_CLI: &str = if cfg!(windows) { "code.cmd" } else { "code" };
+
 /// The extension id `code --install-extension` and `--list-extensions` use.
 const EXTENSION_ID: &str = "oxio.oxio";
 
@@ -103,7 +106,7 @@ pub fn offer_extension_install() -> bool {
     if std::io::stdin().read_line(&mut line).is_err() || !line.trim().eq_ignore_ascii_case("y") {
         return false;
     }
-    let ok = std::process::Command::new("code")
+    let ok = std::process::Command::new(CODE_CLI)
         .arg("--install-extension")
         .arg(&vsix)
         .status()
@@ -118,7 +121,7 @@ pub fn offer_extension_install() -> bool {
 }
 
 fn code_cli_present() -> bool {
-    std::process::Command::new("code")
+    std::process::Command::new(CODE_CLI)
         .arg("--version")
         .output()
         .map(|o| o.status.success())
@@ -126,7 +129,7 @@ fn code_cli_present() -> bool {
 }
 
 fn extension_installed() -> bool {
-    std::process::Command::new("code")
+    std::process::Command::new(CODE_CLI)
         .arg("--list-extensions")
         .output()
         .ok()
