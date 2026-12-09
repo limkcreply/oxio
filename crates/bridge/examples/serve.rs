@@ -4,6 +4,7 @@
 //!   cargo run -p bridge --example serve
 //!   curl -s localhost:7676/health
 //!   curl -N  localhost:7676/events
+//!   cargo run -p bridge --example serve -- 0.0.0.0:7676   # LAN, once paired
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -13,8 +14,6 @@ use safety::{ApprovalRequest, Approver};
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     let b = Bridge::new();
-    // Bind address from argv so a LAN bind can be tried once paired:
-    //   cargo run -p bridge --example serve -- 0.0.0.0:7676
     let addr: SocketAddr = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:7676".into())
@@ -26,8 +25,6 @@ async fn main() -> std::io::Result<()> {
         println!("    enter it once in the client, then it is consumed.");
     }
 
-    // Fire one approval a few seconds in, so a connected /events client sees a
-    // real approval frame and POST /approve has something to answer.
     let approver = BridgeApprover::new(b.clone());
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
