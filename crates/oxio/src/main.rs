@@ -236,8 +236,6 @@ async fn main() -> anyhow::Result<()> {
             let addr: std::net::SocketAddr = bind
                 .parse()
                 .map_err(|_| anyhow::anyhow!("--bind must be host:port, got '{bind}'"))?;
-            // Flag wins; the env var is the way to make it permanent in a shell
-            // profile without retyping it on every start.
             if !cfg!(debug_assertions) && code.is_some() {
                 anyhow::bail!("--code is a development option and is not in release builds");
             }
@@ -263,9 +261,6 @@ async fn main() -> anyhow::Result<()> {
                 b.pin_code(c.clone());
             }
 
-            // The turn runner. Approvals route to the connected device, so a
-            // tool call raised by a prompt sent from the phone is answered on
-            // the phone, not on a terminal nobody is watching.
             let bb = b.clone();
             let cfg_for_runner = cfg.clone();
             b.set_runner(std::sync::Arc::new(move |sid: String, prompt: String| {
@@ -279,17 +274,12 @@ async fn main() -> anyhow::Result<()> {
                         return Err(format!("no session '{sid}' on this machine"));
                     };
                     let approver = std::sync::Arc::new(bridge::BridgeApprover::new(bb.clone()));
-                    // Publish every event to connected clients so tool calls
-                    // appear on the phone as they are dispatched, not only once
-                    // the turn finishes.
                     let sink = bridge::BridgeSink::new(oxio_core::NullSink, bb);
                     ui::run_turn_in_session(&cfg, &info.path, approver, &sink, &prompt)
                         .await
                         .map_err(|e| e.to_string())
                 })
             }));
-            // The code is the whole security boundary for a LAN bind, so it is
-            // printed loudly and never logged anywhere else.
             // Advertise over Bonjour so a client finds this machine by NAME.
             // A DHCP lease moves the address without warning, and an app holding
             // a typed-in IP then reports "nothing listening" when the listener is
