@@ -11,10 +11,7 @@ ci = "github"
 installers = ["shell", "powershell"]
 # Ship the self-updater so `oxio-update` checks for and installs newer releases.
 install-updater = true
-# Target platforms (Rust target-triple syntax). The seatbelt sandbox is macOS-only
-# regardless of target (see crates/tools/src/sandbox.rs) - Linux and Windows both run
-# with the permission-prompt gate as their only protection, which is not a Windows
-# regression since Linux already has no sandbox either.
+# Target platforms (Rust target-triple syntax). The seatbelt sandbox is macOS-only.
 targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
 # Where to host releases
 hosting = "github"
@@ -23,3 +20,4 @@ github-build-setup = "../build-setup.yml"
 
 [dist.github-custom-runners]
 aarch64-apple-darwin = "macos-latest"
+x86_64-pc-windows-msvc = "windows-latest"
