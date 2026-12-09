@@ -188,9 +188,7 @@ pub fn session_index_path() -> PathBuf {
     std::env::var_os("OXIO_SESSION_INDEX")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            let home = std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_default();
+            let home = dirs::home_dir().unwrap_or_default();
             home.join(".oxio").join("session-index")
         })
 }

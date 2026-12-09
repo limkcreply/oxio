@@ -216,6 +216,7 @@ name = "bridge"
 version = "0.1.6"
 dependencies = [
  "async-trait",
+ "dirs",
  "oxio-core",
  "safety",
  "serde_json",
@@ -2291,6 +2292,7 @@ name = "session"
 version = "0.1.6"
 dependencies = [
  "async-trait",
+ "dirs",
  "oxio-core",
  "serde",
  "serde_json",
