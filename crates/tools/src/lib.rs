@@ -2774,8 +2774,6 @@ impl Tool for ToolSearch {
     }
 }
 
-/// The default tool set. Read tools run ungated; write tools (kind=Write) are
-/// fronted by `safety::Guarded` when the kernel is assembled.
 /// Read-only git inspection: `status` / `diff` / `log` / `show`. A dedicated,
 /// structured tool so a small model queries repo state reliably instead of
 /// shelling `git ... | ...`. Writes (commit/add/branch) stay in the gated `bash`.

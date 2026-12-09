@@ -1124,7 +1124,7 @@ fn record_prompt(app: &mut App, text: &str) {
     app.hist_idx = None;
 }
 
-/// Run the oxio TUI. Falls back to the caller on setup failure.
+/// Run the oxio TUI.
 pub async fn run_tui(
     cfg: &Config,
     continue_session: bool,
