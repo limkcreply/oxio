@@ -35,15 +35,55 @@ const MAX_OUTPUT: usize = 64 * 1024;
 /// even before the byte cap bites.
 const MAX_MATCHES: usize = 1000;
 
-/// The shell to run a one-line command through, and the flag that takes the command
-/// as its single argument. `cmd` on Windows (always present, no optional dependency
-/// on Git-for-Windows supplying `sh.exe`); `sh` everywhere else.
-pub fn shell_program() -> (&'static str, &'static str) {
-    if cfg!(windows) {
-        ("cmd", "/C")
-    } else {
-        ("sh", "-c")
-    }
+/// The shell a one-line command runs through. `flags` precede the command string.
+pub struct Shell {
+    pub program: String,
+    pub flags: &'static [&'static str],
+    /// The syntax the model must write, stated in the bash tool's description.
+    pub syntax: &'static str,
+}
+
+const POSIX: &str = "POSIX sh";
+
+/// `sh` off Windows. On Windows, Git Bash when Git is installed, since models write
+/// bash far more reliably than anything else, then PowerShell.
+pub fn shell() -> &'static Shell {
+    static SHELL: std::sync::OnceLock<Shell> = std::sync::OnceLock::new();
+    SHELL.get_or_init(|| {
+        if !cfg!(windows) {
+            return Shell {
+                program: "sh".into(),
+                flags: &["-c"],
+                syntax: POSIX,
+            };
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        match git_bash_from(&path, |p| p.is_file()) {
+            Some(bash) => Shell {
+                program: bash.to_string_lossy().into_owned(),
+                flags: &["-c"],
+                syntax: "bash (Git Bash on Windows: forward slashes, /c/Users/... paths)",
+            },
+            None => Shell {
+                program: "powershell".into(),
+                flags: &["-NoProfile", "-Command"],
+                syntax: "PowerShell (no bash syntax: use `;` not `&&`, Get-ChildItem not ls)",
+            },
+        }
+    })
+}
+
+/// Git Bash sits at `<Git>\bin\bash.exe`, two levels up from `<Git>\cmd\git.exe` on
+/// PATH. Found through git rather than `bash` on PATH, which is often WSL's.
+fn git_bash_from(
+    path: &std::ffi::OsStr,
+    exists: impl Fn(&std::path::Path) -> bool,
+) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .map(|dir| dir.join("git.exe"))
+        .find(|git| exists(git))
+        .and_then(|git| Some(git.parent()?.parent()?.join("bin").join("bash.exe")))
+        .filter(|bash| exists(bash))
 }
 
 fn cap(mut s: String) -> String {
@@ -142,19 +182,34 @@ fn patch_files(patch: &str) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod shell_program_tests {
+mod shell_tests {
     use super::*;
 
     #[test]
-    fn picks_the_shell_this_binary_was_built_for() {
-        // cfg!(windows) is compile-time, so this asserts shell_program() tracks it
-        // exactly - the test runs under the same cfg as the function it checks.
-        let (program, flag) = shell_program();
-        if cfg!(windows) {
-            assert_eq!((program, flag), ("cmd", "/C"));
-        } else {
-            assert_eq!((program, flag), ("sh", "-c"));
+    fn posix_shell_off_windows() {
+        if !cfg!(windows) {
+            let sh = shell();
+            assert_eq!((sh.program.as_str(), sh.flags), ("sh", &["-c"][..]));
         }
+    }
+
+    #[test]
+    fn git_bash_is_found_from_git_on_path_not_from_bash_on_path() {
+        use std::path::{Path, PathBuf};
+        let git = Path::new("/c/Program Files/Git/cmd/git.exe");
+        let bash = Path::new("/c/Program Files/Git/bin/bash.exe");
+        let wsl = Path::new("/c/Windows/System32");
+        let path = std::env::join_paths([wsl, git.parent().unwrap()]).unwrap();
+        let fs = |p: &Path| p == git || p == bash || p == wsl.join("bash.exe");
+        assert_eq!(git_bash_from(&path, fs), Some(PathBuf::from(bash)));
+        let no_git = std::env::join_paths([wsl]).unwrap();
+        assert_eq!(
+            git_bash_from(&no_git, fs),
+            None,
+            "WSL bash alone must not count"
+        );
+        let git_without_bash = |p: &Path| p == git;
+        assert_eq!(git_bash_from(&path, git_without_bash), None);
     }
 
     #[test]
@@ -1864,9 +1919,9 @@ impl Tasks {
 
     /// Spawn a command detached, draining its output into the registry; returns id.
     fn spawn(&self, command: &str, cwd: Option<&str>) -> std::result::Result<u64, String> {
-        let (program, flag) = shell_program();
-        let mut cmd = tokio::process::Command::new(program);
-        cmd.arg(flag)
+        let sh = shell();
+        let mut cmd = tokio::process::Command::new(&sh.program);
+        cmd.args(sh.flags)
             .arg(command)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1899,7 +1954,7 @@ impl Tasks {
     }
 }
 
-/// Run a shell command via `sh -c` (`cmd /C` on Windows - see `shell_program`).
+/// Run a shell command through `shell()`.
 /// `kind()=Write` (arbitrary exec), so `safety::Guarded` gates it. Foreground:
 /// `kill_on_drop`, so the kernel's `guard()` kills it on cancel/deadline (no
 /// orphan). `background:true` runs it detached and returns a task id to poll
@@ -1921,17 +1976,16 @@ impl Tool for BashTool {
         ToolSpec {
             name: "bash".into(),
             description: format!(
-                "Run a shell command via `{}`; returns combined stdout/stderr + exit code. \
-Use for builds, tests, git, and anything without a dedicated tool. Set `background:true` for a \
+                "Run a shell command; returns combined stdout/stderr + exit code. Commands run in \
+{}. Use for builds, tests, git, and anything without a dedicated tool. Set `background:true` for a \
 long-running command - it returns a task id you poll with `task_output`. Prefer the dedicated tools \
-when they fit. The OS in the environment block decides the command syntax - POSIX (`sh`) on macOS/Linux, \
-`cmd.exe` on Windows (no `&&`-as-sh, no `~`, `dir` not `ls`, backslash paths).\n\
+when they fit.\n\
 To LOCATE a file/resource machine-wide: try an index first for a fast hit (`mdfind -name X` on macOS, \
 `locate X` on Linux, `where /R C:\\ X` or `Get-ChildItem -Recurse -Filter X` on Windows), then on \
 macOS/Linux `find / -iname '*X*' 2>/dev/null` is the DEFINITIVE check - it's the only thing that \
 proves absence. Start at `~` and widen to `/` if empty. Empty in the current directory is NEVER the \
 machine-wide answer.",
-                shell_program().0
+                shell().syntax
             ),
             input_schema: json!({
                 "type": "object",
@@ -1988,15 +2042,15 @@ machine-wide answer.",
         // If a sandbox policy is active (OXIO_SANDBOX set - the prompt-off path), run
         // the shell under seatbelt: writes confined to cwd+temp, network off by default.
         // Unset (the interactive, approval-gated path) → run unwrapped, unchanged.
-        let (shell, flag) = shell_program();
-        let base_args = vec![flag.to_string(), command.to_string()];
+        let sh = shell();
+        let mut base_args: Vec<String> = sh.flags.iter().map(|f| f.to_string()).collect();
+        base_args.push(command.to_string());
         let (program, args) = match sandbox::policy_from_env(&cwd) {
             // The sandbox is macOS-only (see sandbox::available), so this arm never
             // actually fires on Windows - kept as the real shell name regardless.
-            Some(policy) => {
-                sandbox::wrap(&policy, shell, &base_args).unwrap_or((shell.to_string(), base_args))
-            }
-            None => (shell.to_string(), base_args),
+            Some(policy) => sandbox::wrap(&policy, &sh.program, &base_args)
+                .unwrap_or((sh.program.clone(), base_args)),
+            None => (sh.program.clone(), base_args),
         };
         let mut cmd = tokio::process::Command::new(&program);
         cmd.args(&args);
