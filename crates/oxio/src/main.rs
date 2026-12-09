@@ -344,9 +344,24 @@ async fn main() -> anyhow::Result<()> {
             // Delegate to the cargo-dist self-updater installed alongside oxio.
             let updater = std::env::current_exe()
                 .ok()
-                .and_then(|p| p.parent().map(|d| d.join("oxio-update")))
+                .and_then(|p| {
+                    let name = format!("oxio-update{}", std::env::consts::EXE_SUFFIX);
+                    p.parent().map(|d| d.join(name))
+                })
                 .filter(|p| p.exists())
                 .unwrap_or_else(|| "oxio-update".into());
+            // Windows cannot overwrite a running oxio.exe, so hand off and exit at once.
+            if cfg!(windows) {
+                return match std::process::Command::new(&updater).spawn() {
+                    Ok(_) => {
+                        println!("updating in the background - run oxio again when it finishes");
+                        Ok(())
+                    }
+                    Err(_) => anyhow::bail!(
+                        "self-updater not installed - reinstall: irm https://limkc.com/install.ps1 | iex"
+                    ),
+                };
+            }
             match std::process::Command::new(&updater).status() {
                 Ok(s) if s.success() => {}
                 Ok(s) => std::process::exit(s.code().unwrap_or(1)),
