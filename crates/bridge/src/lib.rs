@@ -148,12 +148,9 @@ impl Bridge {
     fn pair(&self, code: &str) -> Option<String> {
         let mut slot = self.pair_code.lock().unwrap();
         let expected = slot.clone()?;
-        // Length-independent compare is overkill for six digits typed by hand,
-        // but constant-time avoids leaking a prefix match over repeated tries.
         if !ct_eq(expected.as_bytes(), code.trim().as_bytes()) {
             return None;
         }
-        // A pinned code stays usable; a generated one is spent on first use.
         if !cfg!(debug_assertions) || std::env::var_os("OXIO_BRIDGE_CODE").is_none() {
             *slot = None;
         }
@@ -243,7 +240,6 @@ impl Bridge {
         let method = parts.next().unwrap_or("").to_string();
         let path = parts.next().unwrap_or("/").to_string();
 
-        // Drain headers, keeping only the length so a body can be read exactly.
         let mut content_length = 0usize;
         let mut token = String::new();
         loop {
@@ -280,10 +276,7 @@ impl Bridge {
 
         match (method.as_str(), path.as_str()) {
             ("POST", "/pair") => {
-                let mut buf = vec![0u8; content_length];
-                if content_length > 0 {
-                    rd.read_exact(&mut buf).await?;
-                }
+                let buf = read_body(&mut rd, content_length).await?;
                 let body = String::from_utf8_lossy(&buf).to_string();
                 let code = serde_json::from_str::<serde_json::Value>(&body)
                     .ok()
@@ -298,20 +291,12 @@ impl Bridge {
             }
             ("GET", "/health") => write_json(&mut wr, 200, &health_json()).await,
             ("GET", "/sessions") => write_json(&mut wr, 200, &sessions_json()).await,
-            // /session/<id>: one transcript, so a row in the list opens the
-            // history that belongs to that terminal session.
-            // POST /session/<id>/prompt: run a turn in that session. The reply
-            // is appended to the SAME transcript the CLI reads, so both sides
-            // show one conversation rather than two copies.
             ("POST", p) if p.starts_with("/session/") && p.ends_with("/prompt") => {
                 let id = p
                     .trim_start_matches("/session/")
                     .trim_end_matches("/prompt")
                     .to_string();
-                let mut buf = vec![0u8; content_length];
-                if content_length > 0 {
-                    rd.read_exact(&mut buf).await?;
-                }
+                let buf = read_body(&mut rd, content_length).await?;
                 let prompt = serde_json::from_slice::<serde_json::Value>(&buf)
                     .ok()
                     .and_then(|v| v.get("prompt").and_then(|p| p.as_str()).map(String::from))
@@ -344,10 +329,7 @@ impl Bridge {
             ("GET", "/pending") => write_json(&mut wr, 200, &self.pending_json()).await,
             ("GET", "/events") => self.stream_events(&mut wr).await,
             ("POST", "/approve") => {
-                let mut buf = vec![0u8; content_length];
-                if content_length > 0 {
-                    rd.read_exact(&mut buf).await?;
-                }
+                let buf = read_body(&mut rd, content_length).await?;
                 let body = String::from_utf8_lossy(&buf).to_string();
                 let ok = self.handle_approve(&body);
                 let payload = format!("{{\"ok\":{ok}}}");
@@ -406,8 +388,6 @@ impl Bridge {
         loop {
             match rx.recv().await {
                 Ok(frame) => {
-                    // A write error means the client is gone; ending the task
-                    // closes the socket and drops the receiver.
                     if wr.write_all(frame.as_bytes()).await.is_err() {
                         return Ok(());
                     }
@@ -424,6 +404,21 @@ impl Bridge {
 
 /// Where paired-device tokens live. Machine-level, not per-project: a device is
 /// paired to this computer, not to whichever directory the listener started in.
+/// The client states the body length; refuse anything larger than a prompt can be
+/// before allocating for it.
+async fn read_body<R: AsyncReadExt + Unpin>(rd: &mut R, len: usize) -> std::io::Result<Vec<u8>> {
+    const MAX_BODY: usize = 8 << 20;
+    if len > MAX_BODY {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "request body too large",
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    rd.read_exact(&mut buf).await?;
+    Ok(buf)
+}
+
 fn tokens_path() -> std::path::PathBuf {
     // Overridable so tests never read or write the real credential file.
     if let Some(p) = std::env::var_os("OXIO_BRIDGE_TOKENS") {
@@ -614,7 +609,6 @@ fn transcript_json(id: &str) -> Option<String> {
         let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
         let text = message_text(msg);
 
-        // System turns are machinery, not conversation.
         if role == "system" || role.is_empty() {
             continue;
         }
@@ -628,10 +622,6 @@ fn transcript_json(id: &str) -> Option<String> {
             continue;
         }
 
-        // Tool output is NOT prose. It is file contents and search hits, often
-        // thousands of lines, and inlining it as chat text is what produced the
-        // unreadable dump. It ships as its own kind with a one-line label so the
-        // client can render it collapsed, the way a tool widget already works.
         if role == "tool" {
             turns.push(format!(
                 "{{\"role\":\"tool\",\"label\":{},\"lines\":{},\"text\":{}}}",
@@ -733,8 +723,6 @@ fn repo_label(cwd: &str) -> String {
     }
     let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let trimmed = url.trim_end_matches(".git");
-    // Both shapes reduce to the last two segments: git@host:owner/name and
-    // https://host/owner/name.
     let tail: Vec<&str> = trimmed.rsplit(['/', ':']).take(2).collect::<Vec<_>>();
     if tail.len() == 2 {
         format!("{}/{}", tail[1], tail[0])
@@ -911,6 +899,15 @@ mod tests {
         }
         assert_eq!(tools.len(), 2, "got {tools:?}");
         assert!(tools[0].contains("read_file") && tools[1].contains("grep"));
+    }
+
+    #[tokio::test]
+    async fn oversized_body_is_refused_before_allocating() {
+        let mut empty: &[u8] = b"";
+        let err = read_body(&mut empty, usize::MAX).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let mut body: &[u8] = b"{}";
+        assert_eq!(read_body(&mut body, 2).await.unwrap(), b"{}");
     }
 
     #[test]
