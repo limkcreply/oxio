@@ -218,7 +218,6 @@ dependencies = [
  "async-trait",
  "oxio-core",
  "safety",
- "serde",
  "serde_json",
  "session",
  "tokio",
