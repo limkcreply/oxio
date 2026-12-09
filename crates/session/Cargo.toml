@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+dirs.workspace = true
 oxio-core = { path = "../oxio-core" }
 async-trait.workspace = true
 serde_json.workspace = true  # transcript persistence: one JSON Message per line for --continue lossless resume

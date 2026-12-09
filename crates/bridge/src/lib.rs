@@ -424,8 +424,8 @@ fn tokens_path() -> std::path::PathBuf {
     if let Some(p) = std::env::var_os("OXIO_BRIDGE_TOKENS") {
         return std::path::PathBuf::from(p);
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    std::path::Path::new(&home)
+    dirs::home_dir()
+        .unwrap_or_default()
         .join(".config")
         .join("oxio")
         .join("bridge-tokens.json")
