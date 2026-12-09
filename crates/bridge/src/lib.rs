@@ -469,14 +469,11 @@ fn new_code() -> String {
     format!("{:06}", n % 1_000_000)
 }
 
-/// 32 hex chars of OS randomness. Read from /dev/urandom rather than hashing a
-/// timestamp: this one persists on the client and guards shell execution.
+/// 32 hex chars of OS randomness, never a hashed timestamp: this one persists on the
+/// client and guards shell execution.
 fn new_token() -> String {
     let mut buf = [0u8; 16];
-    if std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut buf))
-        .is_err()
-    {
+    if getrandom::getrandom(&mut buf).is_err() {
         // Never silently downgrade to a weak token.
         panic!("bridge: no OS randomness available for a pairing token");
     }
