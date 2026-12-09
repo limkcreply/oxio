@@ -33,11 +33,27 @@ history stay on your machine.
 
 ## Installation
 
-Install the latest release with one command (prebuilt binary, no Rust toolchain):
+Install the latest release with one command (prebuilt binary, no Rust toolchain).
+
+macOS and Linux:
 
 ```bash
 curl -LsSf https://limkc.com/oxio | sh
 ```
+
+Windows, in PowerShell:
+
+```powershell
+irm https://limkc.com/install.ps1 | iex
+```
+
+Windows, in Command Prompt:
+
+```bat
+curl -fsSL https://limkc.com/install.cmd -o install.cmd && install.cmd && del install.cmd
+```
+
+On Windows, oxio runs shell commands in Git Bash when Git is installed, otherwise in PowerShell.
 
 Or install straight from GitHub Releases:
 
