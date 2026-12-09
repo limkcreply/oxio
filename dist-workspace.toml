@@ -17,3 +17,6 @@ targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-unknown-linux
 hosting = "github"
 # Build the VS Code companion before the binary, which embeds it. The vsix is not committed.
 github-build-setup = "../build-setup.yml"
+
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-latest"
