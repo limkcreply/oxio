@@ -363,6 +363,12 @@ fn should_collapse_paste(s: &str) -> bool {
 /// is a single path (not a phrase); existence + kind are the caller's to check. Shared by
 /// the paste-time image capture and the submit-time file intake.
 fn parse_dropped_path(pasted: &str) -> Option<String> {
+    parse_dropped_path_on(pasted, cfg!(windows))
+}
+
+/// `windows`: `\` is the path separator there, not an escape, and terminals quote a
+/// path with spaces instead of escaping it.
+fn parse_dropped_path_on(pasted: &str, windows: bool) -> Option<String> {
     let s = pasted.trim();
     if s.is_empty() {
         return None;
@@ -377,7 +383,17 @@ fn parse_dropped_path(pasted: &str) -> Option<String> {
     let candidate = if let Some(rest) = unquoted.strip_prefix("file://") {
         // Drop an optional host segment before the leading '/'.
         let path = rest.find('/').map(|i| &rest[i..]).unwrap_or(rest);
+        // file:///C:/x on Windows leaves a "/" before the drive letter.
+        let path = match path.strip_prefix('/') {
+            Some(p) if windows && p.as_bytes().get(1) == Some(&b':') => p,
+            _ => path,
+        };
         path.replace("%20", " ")
+    } else if windows {
+        if unquoted == s && s.contains(char::is_whitespace) {
+            return None;
+        }
+        unquoted.to_string()
     } else {
         // A single shell-escaped path: turn "\ " back into " ". Only accept it if the
         // token has no unescaped whitespace (i.e. it really is one path, not a phrase).
