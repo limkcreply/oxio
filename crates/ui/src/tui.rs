@@ -363,6 +363,12 @@ fn should_collapse_paste(s: &str) -> bool {
 /// is a single path (not a phrase); existence + kind are the caller's to check. Shared by
 /// the paste-time image capture and the submit-time file intake.
 fn parse_dropped_path(pasted: &str) -> Option<String> {
+    parse_dropped_path_on(pasted, cfg!(windows))
+}
+
+/// `windows`: `\` is the path separator there, not an escape, and terminals quote a
+/// path with spaces instead of escaping it.
+fn parse_dropped_path_on(pasted: &str, windows: bool) -> Option<String> {
     let s = pasted.trim();
     if s.is_empty() {
         return None;
@@ -377,7 +383,17 @@ fn parse_dropped_path(pasted: &str) -> Option<String> {
     let candidate = if let Some(rest) = unquoted.strip_prefix("file://") {
         // Drop an optional host segment before the leading '/'.
         let path = rest.find('/').map(|i| &rest[i..]).unwrap_or(rest);
+        // file:///C:/x on Windows leaves a "/" before the drive letter.
+        let path = match path.strip_prefix('/') {
+            Some(p) if windows && p.as_bytes().get(1) == Some(&b':') => p,
+            _ => path,
+        };
         path.replace("%20", " ")
+    } else if windows {
+        if unquoted == s && s.contains(char::is_whitespace) {
+            return None;
+        }
+        unquoted.to_string()
     } else {
         // A single shell-escaped path: turn "\ " back into " ". Only accept it if the
         // token has no unescaped whitespace (i.e. it really is one path, not a phrase).
@@ -3305,13 +3321,40 @@ mod tests {
     fn file_url_and_escaped_spaces() {
         let p = touch("with space.png");
         let s = p.to_str().unwrap();
-        // macOS drag-drop escapes spaces as "\ ".
-        let escaped = s.replace(' ', "\\ ");
-        assert_eq!(dropped_image_path(&escaped).as_deref(), Some(s));
+        // Dropped the way each platform's terminal sends it: macOS escapes the space,
+        // Windows quotes the path.
+        let dropped = if cfg!(windows) {
+            format!("\"{s}\"")
+        } else {
+            s.replace(' ', "\\ ")
+        };
+        assert_eq!(dropped_image_path(&dropped).as_deref(), Some(s));
         // file:// URL with %20-encoded space.
         let url = format!("file://{}", s.replace(' ', "%20"));
         assert_eq!(dropped_image_path(&url).as_deref(), Some(s));
         std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn windows_drops_keep_backslashes_and_drive_letters() {
+        let w = |p: &str| super::parse_dropped_path_on(p, true);
+        assert_eq!(
+            w(r"C:\Users\me\a.png").as_deref(),
+            Some(r"C:\Users\me\a.png")
+        );
+        assert_eq!(
+            w("\"C:\\my pics\\a.png\"").as_deref(),
+            Some(r"C:\my pics\a.png")
+        );
+        assert_eq!(
+            w("file:///C:/my%20pics/a.png").as_deref(),
+            Some("C:/my pics/a.png")
+        );
+        assert_eq!(w("look at this"), None);
+        assert_eq!(
+            super::parse_dropped_path_on(r"/tmp/my\ a.png", false).as_deref(),
+            Some("/tmp/my a.png")
+        );
     }
 
     #[test]
