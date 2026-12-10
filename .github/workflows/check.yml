@@ -12,3 +12,37 @@ jobs:
       - uses: actions/checkout@v4
       - run: cargo check --workspace --all-targets
       - run: cargo test --workspace --no-fail-fast
+
+  windows-install:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Package the VS Code companion
+        run: |
+          cd editors/vscode
+          npm ci
+          npx --yes @vscode/vsce package -o oxio.vsix
+      - name: Install dist
+        run: irm https://github.com/axodotdev/cargo-dist/releases/download/v0.32.0/cargo-dist-installer.ps1 | iex
+      - run: dist build --artifacts=local --target=x86_64-pc-windows-msvc
+      - run: dist build --artifacts=global
+      - name: Install from the built release and run it
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          Start-Process python -ArgumentList "-m","http.server","8000","--directory","target/distrib"
+          Start-Sleep 3
+          $env:OXIO_DOWNLOAD_URL = "http://localhost:8000"
+          $env:OXIO_INSTALL_DIR = "$env:RUNNER_TEMP\oxio"
+          irm http://localhost:8000/oxio-installer.ps1 | iex
+          Get-ChildItem -Recurse $env:OXIO_INSTALL_DIR | Select-Object FullName, Length | Format-List
+          $exe = Get-ChildItem -Recurse $env:OXIO_INSTALL_DIR -Filter oxio.exe | Select-Object -First 1
+          if (-not $exe) { throw "oxio.exe was not installed" }
+          if (-not (Test-Path (Join-Path $exe.DirectoryName "oxio-update.exe"))) { throw "oxio-update.exe was not installed" }
+          & $exe.FullName --version
+          if ($LASTEXITCODE -ne 0) { throw "oxio --version failed" }
+          & $exe.FullName config path
+          if ($LASTEXITCODE -ne 0) { throw "oxio config path failed" }
