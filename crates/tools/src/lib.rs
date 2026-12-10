@@ -1958,8 +1958,7 @@ impl Tasks {
 /// `kind()=Write` (arbitrary exec), so `safety::Guarded` gates it. Foreground:
 /// `kill_on_drop`, so the kernel's `guard()` kills it on cancel/deadline (no
 /// orphan). `background:true` runs it detached and returns a task id to poll
-/// with `task_output`. v1 GATE-ONLY - no OS sandbox (deferred as its own module;
-/// macOS has one, see `sandbox::available` - Linux and Windows do not yet).
+/// with `task_output`.
 pub struct BashTool {
     tasks: Arc<Tasks>,
 }
@@ -2046,8 +2045,6 @@ machine-wide answer.",
         let mut base_args: Vec<String> = sh.flags.iter().map(|f| f.to_string()).collect();
         base_args.push(command.to_string());
         let (program, args) = match sandbox::policy_from_env(&cwd) {
-            // The sandbox is macOS-only (see sandbox::available), so this arm never
-            // actually fires on Windows - kept as the real shell name regardless.
             Some(policy) => sandbox::wrap(&policy, &sh.program, &base_args)
                 .unwrap_or((sh.program.clone(), base_args)),
             None => (sh.program.clone(), base_args),
