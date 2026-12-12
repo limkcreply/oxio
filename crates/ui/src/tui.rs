@@ -69,6 +69,93 @@ struct Row {
     style: Style,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Part {
+    Banner,
+    Prompt,
+    Thinking,
+    Prose,
+    Tool,
+    Approval,
+    Question,
+    Note,
+}
+
+impl Part {
+    fn continues(self) -> bool {
+        !matches!(self, Part::Prompt | Part::Tool)
+    }
+}
+
+/// Blank lines between blocks come only from here. A blank line pushed at the start of
+/// a block or after another blank is dropped, so pushing one to make space does nothing.
+struct Spacer {
+    part: Option<Part>,
+    gap_due: bool,
+    last_blank: bool,
+}
+
+impl Spacer {
+    fn new() -> Self {
+        Spacer {
+            part: None,
+            gap_due: true,
+            last_blank: false,
+        }
+    }
+
+    fn begin(&mut self, part: Part) {
+        if self.part == Some(part) && part.continues() {
+            return;
+        }
+        self.part = Some(part);
+        self.gap_due = true;
+    }
+
+    fn admit(&mut self, blank: bool) -> Option<bool> {
+        if blank {
+            if self.last_blank || self.gap_due {
+                return None;
+            }
+            self.last_blank = true;
+            return Some(false);
+        }
+        let gap = self.gap_due && !self.last_blank;
+        self.gap_due = false;
+        self.last_blank = false;
+        Some(gap)
+    }
+}
+
+fn hanging_indent(text: &str) -> usize {
+    let lead = text.chars().take_while(|c| *c == ' ').count();
+    let mut rest = text.chars().skip(lead);
+    match (rest.next(), rest.next()) {
+        (Some('⎿' | '✓' | '✗' | '→' | '↳' | '?' | '❯' | '-' | '*' | '•' | '+'), Some(' ')) => {
+            lead + 2
+        }
+        _ => lead,
+    }
+}
+
+fn wrap_hanging(text: &str, width: usize) -> Vec<String> {
+    let first = wrap_text(text, width);
+    let indent = hanging_indent(text);
+    if first.len() == 1 || indent == 0 || indent * 2 >= width {
+        return first;
+    }
+    let head = first[0].clone();
+    let rest: String = text.chars().skip(head.chars().count()).collect();
+    let pad = " ".repeat(indent);
+    let mut out = vec![head];
+    out.extend(
+        wrap_text(rest.trim_start(), width - indent)
+            .into_iter()
+            .map(|r| format!("{pad}{r}")),
+    );
+    out
+}
+
 /// The sink handed to `run_turn`: forwards every stream event to the UI loop.
 struct TuiSink {
     tx: tokio::sync::mpsc::UnboundedSender<StreamEvent>,
@@ -986,6 +1073,10 @@ enum PickTarget {
 
 struct App {
     rows: Vec<Row>,
+    spacer: Spacer,
+    // shown on the indicator row: the tool call in flight, or how the last turn ended
+    running_tool: Option<String>,
+    last_turn: Option<String>,
     input: String,
     cursor: usize,           // byte offset of the caret within `input`
     history: Vec<String>,    // submitted prompts, oldest first
@@ -1060,11 +1151,22 @@ impl App {
         Style::default().add_modifier(Modifier::DIM)
     }
 
+    fn begin(&mut self, part: Part) {
+        self.spacer.begin(part);
+    }
+
     fn push(&mut self, text: impl Into<String>, style: Style) {
-        self.rows.push(Row {
-            text: text.into(),
-            style,
-        });
+        let text = text.into();
+        let Some(gap) = self.spacer.admit(text.trim().is_empty()) else {
+            return;
+        };
+        if gap {
+            self.rows.push(Row {
+                text: String::new(),
+                style: Style::default(),
+            });
+        }
+        self.rows.push(Row { text, style });
     }
 
     /// Fold the current streamed buffers (thinking + answer) into the transcript.
@@ -1075,10 +1177,16 @@ impl App {
         // `take` moves the buffers out so we don't hold an immutable borrow of
         // `self` while `push` borrows it mutably.
         let think = std::mem::take(&mut self.think);
+        if !think.trim().is_empty() {
+            self.begin(Part::Thinking);
+        }
         for l in think.lines() {
             self.push(l.to_string(), Self::dim());
         }
         let live = std::mem::take(&mut self.live);
+        if !live.trim().is_empty() {
+            self.begin(Part::Prose);
+        }
         for l in live.lines() {
             self.push(l.to_string(), Style::default());
         }
@@ -1202,6 +1310,9 @@ pub async fn run_tui(
 
     let mut app = App {
         rows: Vec::new(),
+        spacer: Spacer::new(),
+        running_tool: None,
+        last_turn: None,
         input: String::new(),
         cursor: 0,
         history: load_prompt_history(),
@@ -1269,6 +1380,7 @@ pub async fn run_tui(
     let restored = session.snapshot();
     if !restored.is_empty() {
         use oxio_core::Role;
+        app.begin(Part::Note);
         app.push(
             format!("  oxio · resumed session ({} messages)", restored.len()),
             App::dim(),
@@ -1281,19 +1393,19 @@ pub async fn run_tui(
             }
             match m.role {
                 Role::User => {
-                    app.push(String::new(), Style::default());
+                    app.begin(Part::Prompt);
                     app.push(format!("❯ {}", text.replace('\n', " ")), user_hl());
-                    app.push(String::new(), Style::default());
                 }
                 Role::Assistant => {
+                    app.begin(Part::Prose);
                     for line in text.lines() {
                         app.push(line.to_string(), Style::default());
                     }
-                    app.push(String::new(), Style::default());
                 }
                 _ => {} // skip system/tool messages in the visual replay
             }
         }
+        app.begin(Part::Note);
         app.push("─── resumed; continue below ───".to_string(), App::dim());
         app.ctx_used = context::estimate_tokens(&restored);
     } else {
@@ -1308,7 +1420,7 @@ pub async fn run_tui(
             .ok()
             .and_then(|p| p.to_str().map(String::from))
             .unwrap_or_default();
-        app.push("", Style::default());
+        app.begin(Part::Banner);
         for l in ["  ┌─┐╲ ╱│┌─┐", "  │ │ ╳ ││ │", "  └─┘╱ ╲│└─┘"]
         {
             app.push(l.to_string(), accent);
@@ -1499,13 +1611,11 @@ async fn event_loop(
                                        // Editor selection (VS Code, etc.): pulled at submit by the caller and passed in. Shown as
                                        // a chip and added to the model context. The `❯ {text}` echo stays clean; only turn_text
                                        // carries the code.
-                                       // Blank above the prompt (top space) and below it (bottom space).
-        app.push(String::new(), Style::default());
+        app.begin(Part::Prompt);
         app.push(format!("❯ {text}"), user_hl());
         if let Some(sel) = &selection {
             app.push(format!("  {}", sel.chip()), App::dim());
         }
-        app.push(String::new(), Style::default());
         let mut images: Vec<String> = app.pending_images.drain(..).collect();
         let mut turn_text = text.clone();
         if let Some(sel) = &selection {
@@ -1656,7 +1766,7 @@ async fn event_loop(
                 // A row with a background (the user-prompt bar) is padded to full width
                 // so the highlight spans the pane, not just the glyphs. Plain rows aren't.
                 let pad = r.style.bg.is_some();
-                for mut piece in wrap_text(&r.text, width) {
+                for mut piece in wrap_hanging(&r.text, width) {
                     if pad {
                         let len = piece.chars().count();
                         if len < width {
@@ -1830,24 +1940,30 @@ async fn event_loop(
                                         resync_ctx_window(app, compactor).await;
                                         let reachable = !providers::list_models(&base_url).await.is_empty();
                                         if reachable {
+                                            app.begin(Part::Note);
                                             app.push(format!("connected → {name} · {model}"), App::dim());
                                         } else {
+                                            app.begin(Part::Note);
                                             app.push(
                                                 format!("set → {name} · {model} (endpoint {base_url} is not answering)"),
                                                 App::dim(),
                                             );
                                         }
                                     }
-                                    Err(e) => app.push(
-                                        format!("connect: cannot connect to '{name}': {e} (config saved; restart to apply)"),
-                                        App::dim(),
-                                    ),
+                                    Err(e) => {
+                                        app.begin(Part::Note);
+                                        app.push(
+                                            format!("connect: cannot connect to '{name}': {e} (config saved; restart to apply)"),
+                                            App::dim(),
+                                        );
+                                    }
                                 }
                             }
                             continue;
                         }
                         (KeyCode::Esc, _) if app.pending_pick.is_some() => {
                             app.pending_pick = None;
+                            app.begin(Part::Note);
                             app.push("  (connect cancelled)".to_string(), App::dim());
                         }
                         (_, _) if app.pending_pick.is_some() => {}
@@ -1871,6 +1987,7 @@ async fn event_loop(
                                 app.pending_ask_options.clear();
                                 app.pending_ask_sel = None;
                                 resume_after_ask(app);
+                                app.begin(Part::Question);
                                 app.push("  (question dismissed)".to_string(), App::dim());
                             } else if app.ghost.is_some() {
                                 // A pending ghost? Esc dismisses it first (not the turn).
@@ -1915,6 +2032,7 @@ async fn event_loop(
                             // "Other" is not an answer, it is the way to write one: hand the
                             // composer back with the question still pending.
                             if answer.as_deref() == Some(OTHER_OPTION) {
+                                app.begin(Part::Question);
                                 app.push("  ↳ answering in your own words".to_string(), App::dim());
                                 continue;
                             }
@@ -1924,6 +2042,7 @@ async fn event_loop(
                             if let Some(r) = reply {
                                 match answer {
                                     Some(a) => {
+                                        app.begin(Part::Question);
                                         app.push(format!("  ↳ {a}"), App::dim());
                                         let _ = r.send(Some(a));
                                     }
@@ -1952,6 +2071,7 @@ async fn event_loop(
                                 if text.is_empty() {
                                     let _ = r.send(None);
                                 } else {
+                                    app.begin(Part::Question);
                                     app.push(format!("  ↳ {text}"), App::dim());
                                     let _ = r.send(Some(text));
                                 }
@@ -1980,11 +2100,15 @@ async fn event_loop(
                                 record_prompt(app, &text); // slash commands recall too (resets hist_idx)
                                 app.input.clear();
                                 app.cursor = 0;
+                                app.begin(Part::Note);
                                 match cmd.split_whitespace().next().unwrap_or("") {
                                     "quit" | "q" | "exit" => app.quit = true,
                                     "clear" => {
                                         session.clear();
                                         app.rows.clear();
+                                        app.spacer = Spacer::new();
+                                        app.last_turn = None;
+                                        app.begin(Part::Note);
                                         app.push("(session cleared)", App::dim());
                                     }
                                     "imageq" | "imageQ" => {
@@ -2475,6 +2599,9 @@ async fn event_loop(
                 match ev {
                     StreamEvent::TextDelta(t) => {
                         app.out_chars += t.len();
+                        if !t.trim().is_empty() {
+                            app.begin(Part::Prose);
+                        }
                         app.live.push_str(&t);
                         // Flush completed lines to scrollback; keep the trailing partial.
                         while let Some(nl) = app.live.find('\n') {
@@ -2484,6 +2611,9 @@ async fn event_loop(
                         }
                     }
                     StreamEvent::ThinkingDelta(t) => {
+                        if !t.trim().is_empty() {
+                            app.begin(Part::Thinking);
+                        }
                         app.think.push_str(&t);
                         while let Some(nl) = app.think.find('\n') {
                             let line = app.think[..nl].to_string();
@@ -2492,25 +2622,30 @@ async fn event_loop(
                         }
                     }
                     StreamEvent::Notice { level, text } => {
-                        // Count tool dispatches (kernel emits "→ <tool> …") for the summary.
-                        if text.starts_with('\u{2192}') {
-                            app.tool_calls += 1;
-                        }
-                        // Bold ONLY tool labels (→ dispatch, ✓/✗ result) - they're the
-                        // scannable anchors. Everything else stays plain/dim (no bold fatigue).
                         let t = text.trim_start();
-                        let is_tool_label = text.starts_with('\u{2192}')
-                            || t.starts_with('\u{2713}')
-                            || t.starts_with('\u{2717}');
-                        let style = if is_tool_label {
+                        // The kernel sends a tool call as "→ x" then "✓ x" or "✗ x". The
+                        // dispatch line lives on the indicator row, so scrollback shows the
+                        // call once, as its result header.
+                        if let Some(running) = text.strip_prefix('\u{2192}') {
+                            app.tool_calls += 1;
+                            app.running_tool = Some(running.trim().to_string());
+                            continue;
+                        }
+                        let is_result = t.starts_with('\u{2713}') || t.starts_with('\u{2717}');
+                        let style = if is_result {
+                            app.running_tool = None;
+                            app.begin(Part::Tool);
                             Style::default().add_modifier(Modifier::BOLD)
                         } else if matches!(level, NoticeLevel::Warn) {
                             Style::default().fg(Color::Yellow)
                         } else {
                             App::dim()
                         };
-                        // A notice may carry several lines (capped tool output) - each to scrollback.
+                        if !is_result && !t.starts_with('\u{23bf}') {
+                            app.begin(Part::Note);
+                        }
                         for line in text.split('\n') {
+                            let line = if is_result { line.trim_start() } else { line };
                             app.push(line.to_string(), style);
                         }
                     }
@@ -2554,6 +2689,17 @@ async fn event_loop(
                 // The WHOLE turn finished (all steps + tool calls). Now settle: fold any
                 // trailing text, stop the indicator, refresh status, idle the tab, bell.
                 app.commit_stream();
+                if let Some(t) = app.running_tool.take() {
+                    app.begin(Part::Tool);
+                    app.push(format!("\u{2192} {t} (stopped)"), App::dim());
+                }
+                if let Some(started) = app.working {
+                    app.last_turn = Some(format!(
+                        "worked {} \u{b7} done {}",
+                        fmt_elapsed(started.elapsed().as_secs()),
+                        clock(app.tz_offset)
+                    ));
+                }
                 app.working = None;
                 app.agents.clear();
                 app.out_chars = 0;
@@ -2600,7 +2746,7 @@ async fn event_loop(
                 // lines change (red removed, green added) before allowing - not blind.
                 let diff = tools::diff_preview(&req.tool, &req.input);
                 if !diff.is_empty() {
-                    app.push(String::new(), Style::default());
+                    app.begin(Part::Approval);
                     let shown = diff.len().min(60);
                     for (kind, line) in diff.iter().take(shown) {
                         let style = match kind {
@@ -2626,7 +2772,7 @@ async fn event_loop(
             // read). The question goes to scrollback; options take over the composer as a
             // highlighted list, so the first row is already armed for Enter.
             Some(req) = ask_rx.recv() => {
-                app.push(String::new(), Style::default());
+                app.begin(Part::Question);
                 app.push(format!("  ? {}", req.question), Style::default().add_modifier(Modifier::BOLD));
                 if req.options.is_empty() {
                     app.push("  type your answer and press Enter · Esc to skip".to_string(), App::dim());
@@ -2644,6 +2790,7 @@ async fn event_loop(
             // Background MCP connect results - stream in as each server resolves, so the
             // input box was usable immediately and status fills in place.
             Some((name, res)) = mcp_rx.recv() => {
+                app.begin(Part::Banner);
                 match res {
                     Ok(n) => app.push(format!("  mcp    {name}  ● connected ({n} tool(s))"), App::dim()),
                     Err(e) => app.push(format!("  mcp    {name}  ○ offline - {}", e.lines().next().unwrap_or("unreachable")), App::dim()),
@@ -2654,6 +2801,7 @@ async fn event_loop(
             Some(()) = appr_cancel_rx.recv() => {
                 if app.pending.take().is_some() {
                     app.pending_summary = String::new();
+                    app.begin(Part::Approval);
                     app.push("  ⎿ answered in editor".to_string(), App::dim());
                 }
             }
@@ -2857,7 +3005,11 @@ fn draw(f: &mut ratatui::Frame, app: &App) {
         let secs = started.elapsed().as_secs();
         let word = WORDS[(secs as usize / 6) % WORDS.len()]; // cycle every 6s (calm)
         let toks = app.out_chars / 4;
-        let mut spans = shimmer_spans(&format!("{sp} {word}…"), app.tick);
+        let label = match &app.running_tool {
+            Some(t) => truncate_to(t, (area.width as usize / 2).max(12)),
+            None => format!("{word}…"),
+        };
+        let mut spans = shimmer_spans(&format!("{sp} {label}"), app.tick);
         spans.push(Span::styled(
             format!(
                 " ({} · ↓{toks} tokens · Esc to interrupt)",
@@ -2874,6 +3026,8 @@ fn draw(f: &mut ratatui::Frame, app: &App) {
         Line::from(spans)
     } else if !app.queued.is_empty() {
         Line::styled(format!("⏎ {} queued", app.queued.len()), App::dim())
+    } else if let Some(t) = &app.last_turn {
+        Line::styled(format!("\u{2713} {t}"), App::dim())
     } else {
         Line::raw("")
     };
@@ -3279,6 +3433,95 @@ mod tests {
         let composer = format!("check this {marker} please");
         let expanded = super::expand_pastes(&composer, &[(marker.to_string(), full.to_string())]);
         assert!(expanded.contains("line6") && !expanded.contains("[pasted #1"));
+    }
+
+    fn lay_out(script: &[(Option<super::Part>, &str)]) -> Vec<String> {
+        let mut sp = super::Spacer::new();
+        let mut out = Vec::new();
+        for (part, text) in script {
+            if let Some(p) = part {
+                sp.begin(*p);
+            }
+            if let Some(gap) = sp.admit(text.trim().is_empty()) {
+                if gap {
+                    out.push(String::new());
+                }
+                out.push(text.to_string());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn one_blank_line_between_sources_and_none_inside_a_block() {
+        use super::Part::*;
+        let got = lay_out(&[
+            (Some(Prompt), "❯ check the news"),
+            (Some(Tool), "✓ Search the web: passport"),
+            (None, "  ⎿ headline"),
+            (None, "  ⎿ … (+121 lines)"),
+            (Some(Prose), "Yes, there is recent reporting."),
+            (Some(Prose), ""),
+            (Some(Prose), "Second paragraph."),
+            (Some(Prose), ""),
+            (Some(Tool), "✓ Read a.rs"),
+            (Some(Tool), "✓ Read b.rs"),
+            (Some(Prompt), "❯ ok"),
+        ]);
+        assert_eq!(
+            got,
+            vec![
+                "",
+                "❯ check the news",
+                "",
+                "✓ Search the web: passport",
+                "  ⎿ headline",
+                "  ⎿ … (+121 lines)",
+                "",
+                "Yes, there is recent reporting.",
+                "",
+                "Second paragraph.",
+                "",
+                "✓ Read a.rs",
+                "",
+                "✓ Read b.rs",
+                "",
+                "❯ ok",
+            ]
+        );
+    }
+
+    #[test]
+    fn blank_lines_a_source_sends_never_stack_into_a_double_gap() {
+        use super::Part::*;
+        let got = lay_out(&[
+            (Some(Prose), ""),
+            (Some(Prose), ""),
+            (Some(Prose), "answer"),
+            (Some(Prose), ""),
+            (Some(Prose), ""),
+            (Some(Prose), ""),
+            (Some(Prose), "more"),
+            (Some(Prose), ""),
+            (Some(Prose), ""),
+            (Some(Note), ""),
+            (Some(Note), "(session cleared)"),
+        ]);
+        assert_eq!(got, vec!["", "answer", "", "more", "", "(session cleared)"]);
+        assert!(!got.windows(2).any(|w| w[0].is_empty() && w[1].is_empty()));
+    }
+
+    #[test]
+    fn a_wrapped_line_stays_under_its_gutter() {
+        let rows = super::wrap_hanging("  ⎿ Harry and Meghan in London on Friday", 20);
+        assert_eq!(rows[0], "  ⎿ Harry and ");
+        assert!(rows[1..]
+            .iter()
+            .all(|r| r.starts_with("    ") && r.chars().count() <= 20));
+        assert_eq!(
+            super::wrap_hanging("plain prose that wraps around", 10)[1],
+            "prose "
+        );
     }
 
     #[test]
