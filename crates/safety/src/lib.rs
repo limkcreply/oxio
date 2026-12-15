@@ -149,7 +149,13 @@ impl Tool for Guarded {
     fn summarize(&self, input: &Value) -> String {
         self.inner.summarize(input)
     }
+    fn needs_approval(&self, input: &Value) -> bool {
+        self.inner.needs_approval(input)
+    }
     async fn call(&self, input: Value, ctx: &Ctx) -> Result<ToolOutput> {
+        if !self.inner.needs_approval(&input) {
+            return self.inner.call(input, ctx).await;
+        }
         let name = self.inner.spec().name;
         // EVERY write asks - no blanket grant suppresses it. Create/edit/delete, our own
         // artifact or the user's file: all identical, all prompt. (A cached "always allow"
@@ -295,6 +301,9 @@ impl Tool for Checkpointing {
     }
     fn summarize(&self, input: &Value) -> String {
         self.inner.summarize(input)
+    }
+    fn needs_approval(&self, input: &Value) -> bool {
+        self.inner.needs_approval(input)
     }
     async fn call(&self, input: Value, ctx: &Ctx) -> Result<ToolOutput> {
         let name = self.inner.spec().name;

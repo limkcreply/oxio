@@ -416,10 +416,12 @@ function onNotice(m) {
     } else if (t.startsWith("✓ ") || t.startsWith("✗ ")) {
       const ok = t.startsWith("✓");
       const summary = t.slice(2);
-      if (!(tool && tool.dataset.summary === summary && tool.classList.contains("running"))) {
-        endBlocks();
-        tool = addStep(toolStep(summary));
-      }
+      // An approval card between the start and the result ends the timeline block, so the
+      // running step is looked up by its summary rather than assumed to be the latest.
+      const started = [...log.querySelectorAll(".tool.running")].reverse().find((n) => n.dataset.summary === summary);
+      prose = null;
+      finishThinking();
+      tool = started || addStep(toolStep(summary));
       tool.classList.remove("running");
       tool.classList.add(ok ? "ok" : "failed");
     } else if (t.startsWith("⎿ ")) {
@@ -619,6 +621,12 @@ function handle(m) {
       if (prose) {
         prose.node.innerHTML = markdown(prose.raw);
         addCodeCopy(prose.node);
+      }
+      for (const n of log.querySelectorAll(".step.running")) {
+        n.classList.remove("running");
+        n.classList.add("stopped");
+        const name = n.querySelector(".tool-name");
+        if (name) name.textContent += " (stopped)";
       }
       endSteps();
       if (answer) answerActions(answer);
