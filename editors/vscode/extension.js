@@ -38,6 +38,7 @@ function currentSelection() {
 }
 
 function activate(context) {
+  require("./chat").register(context, currentSelection);
   const app = express();
   app.use(express.json({ limit: "10mb" }));
   const transports = {};

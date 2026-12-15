@@ -1,8 +1,8 @@
 {
   "name": "oxio",
   "displayName": "oxio",
-  "description": "Sends the active editor selection to the oxio CLI running in the integrated terminal, and shows its file changes as a native diff you accept or reject.",
-  "version": "0.1.7",
+  "description": "oxio in VS Code: a chat panel in the sidebar, the active selection sent to the oxio CLI, and file changes shown as a native diff you accept or reject.",
+  "version": "0.1.8",
   "publisher": "limkc",
   "engines": {
     "vscode": "^1.80.0"
@@ -15,7 +15,66 @@
   ],
   "main": "./extension.js",
   "contributes": {
+    "viewsContainers": {
+      "secondarySidebar": [
+        {
+          "id": "oxio-chat",
+          "title": "oxio",
+          "icon": "media/oxio.svg",
+          "when": "!oxio.noSecondarySidebar"
+        }
+      ],
+      "activitybar": [
+        {
+          "id": "oxio-chat-fallback",
+          "title": "oxio",
+          "icon": "media/oxio.svg",
+          "when": "oxio.noSecondarySidebar"
+        }
+      ]
+    },
+    "views": {
+      "oxio-chat": [
+        {
+          "type": "webview",
+          "id": "oxio.chat",
+          "name": "Chat",
+          "when": "!oxio.noSecondarySidebar"
+        }
+      ],
+      "oxio-chat-fallback": [
+        {
+          "type": "webview",
+          "id": "oxio.chatFallback",
+          "name": "Chat",
+          "when": "oxio.noSecondarySidebar"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "oxio",
+      "properties": {
+        "oxio.path": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the oxio binary. Empty finds it in ~/.cargo/bin or on PATH."
+        }
+      }
+    },
     "commands": [
+      {
+        "command": "oxio.chat.open",
+        "title": "oxio: Open Chat",
+        "icon": {
+          "light": "media/oxio-light.svg",
+          "dark": "media/oxio-dark.svg"
+        }
+      },
+      {
+        "command": "oxio.chat.new",
+        "title": "oxio: New Chat",
+        "icon": "$(add)"
+      },
       {
         "command": "oxio.diff.accept",
         "title": "oxio: Accept Diff",
@@ -28,7 +87,18 @@
       }
     ],
     "menus": {
+      "view/title": [
+        {
+          "command": "oxio.chat.new",
+          "when": "view == oxio.chat || view == oxio.chatFallback",
+          "group": "navigation"
+        }
+      ],
       "editor/title": [
+        {
+          "command": "oxio.chat.open",
+          "group": "navigation@100"
+        },
         {
           "command": "oxio.diff.accept",
           "when": "resourceScheme == oxio-diff",

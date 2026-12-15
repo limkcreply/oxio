@@ -28,7 +28,7 @@ reedline.workspace = true
 ratatui = "0.29"
 crossterm = { version = "0.28", features = ["event-stream"] }
 # tokio: signal (Ctrl-C) + rt + process (hooks) + time (TUI frame ticks) + macros (select)
-tokio = { workspace = true, features = ["signal", "rt", "process", "time", "macros"] }
+tokio = { workspace = true, features = ["signal", "rt", "process", "time", "macros", "io-std", "io-util"] }
 futures.workspace = true  # StreamExt for the crossterm async event stream in the TUI
 tokio-util = "0.7"  # CancellationToken to interrupt a turn from the TUI (same type as Ctx.cancel); already in lock via oxio-core
 

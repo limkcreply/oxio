@@ -1,0 +1,728 @@
+// Renders `oxio --stream-json` events relayed by chat.js. Every block (prompt, answer, tool call,
+// note, approval) is one element in #log, and spacing between blocks comes from CSS only.
+
+const vscode = acquireVsCodeApi();
+const main = document.getElementById("main");
+const welcome = document.getElementById("welcome");
+const log = document.getElementById("log");
+const input = document.getElementById("input");
+const send = document.getElementById("send");
+const statusEl = document.getElementById("status");
+const modelChip = document.getElementById("model");
+const ctxChip = document.getElementById("ctx");
+const running = document.getElementById("running");
+const runningLabel = document.getElementById("running-label");
+const runningTime = document.getElementById("running-time");
+const queueEl = document.getElementById("queue");
+
+const ICON_SEND =
+  '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M3.5 7.5L8 3l4.5 4.5"/></svg>';
+const ICON_STOP = '<svg width="12" height="12" viewBox="0 0 12 12"><rect x="1" y="1" width="10" height="10" rx="2" fill="currentColor"/></svg>';
+const ICON_COPY =
+  '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5h2"/></svg>';
+const ICON_CHECK =
+  '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.5l3.2 3L13 4.5"/></svg>';
+const ICON_OPEN =
+  '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M9 2H4a1.5 1.5 0 0 0-1.5 1.5v9A1.5 1.5 0 0 0 4 14h8a1.5 1.5 0 0 0 1.5-1.5V6.5z"/><path d="M9 2v4.5h4.5"/><path d="M6 11l3.5-3.5M7 7.5h2.5V10"/></svg>';
+
+function iconButton(cls, icon, label, onClick) {
+  const b = el("button", cls);
+  b.type = "button";
+  b.innerHTML = icon;
+  b.title = label;
+  b.setAttribute("aria-label", label);
+  b.addEventListener("click", () => onClick(b));
+  return b;
+}
+
+function flashCopied(b) {
+  b.innerHTML = ICON_CHECK;
+  b.title = "Copied";
+  setTimeout(() => {
+    b.innerHTML = ICON_COPY;
+    b.title = "Copy";
+  }, 1500);
+}
+send.innerHTML = ICON_SEND;
+
+function syncWelcome() {
+  welcome.hidden = log.childElementCount > 0;
+}
+
+let busy = false;
+let prose = null;
+let thinking = null;
+let tool = null;
+let steps = null;
+let model = "";
+let tokens = { input: 0, output: 0 };
+let queued = [];
+let turnStart = 0;
+let timer = null;
+let pendingApproval = null;
+let replaying = false;
+let answerStamped = false;
+let turnAnswer = [];
+let lastDay = "";
+
+function dayDivider(at) {
+  const d = new Date(at || Date.now());
+  const day = d.toDateString();
+  if (day === lastDay) return;
+  lastDay = day;
+  const row = el("div", "item day");
+  row.appendChild(el("span", "", d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" })));
+  add(row);
+}
+
+function answerActions(text) {
+  const row = el("div", "item answer-actions");
+  row.appendChild(
+    iconButton("action", ICON_COPY, "Copy", (b) => {
+      vscode.postMessage({ type: "copy", text });
+      flashCopied(b);
+    }),
+  );
+  row.appendChild(iconButton("action", ICON_OPEN, "Open in editor", () => vscode.postMessage({ type: "openMarkdown", text })));
+  add(row);
+}
+
+function addCodeCopy(node) {
+  for (const pre of node.querySelectorAll("pre")) {
+    pre.appendChild(
+      iconButton("code-copy", ICON_COPY, "Copy", (b) => {
+        vscode.postMessage({ type: "copy", text: pre.querySelector("code")?.textContent ?? "" });
+        flashCopied(b);
+      }),
+    );
+  }
+}
+
+function clock(at) {
+  return new Date(at || Date.now()).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+
+function secs(ms) {
+  const s = Math.max(Math.round(ms / 1000), 0);
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+}
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function add(node) {
+  const stick = main.scrollHeight - main.scrollTop - main.clientHeight < 40;
+  log.appendChild(node);
+  syncWelcome();
+  if (stick) main.scrollTop = main.scrollHeight;
+  return node;
+}
+
+function scroll() {
+  if (main.scrollHeight - main.scrollTop - main.clientHeight < 200) main.scrollTop = main.scrollHeight;
+}
+
+function finishThinking() {
+  if (thinking) {
+    thinking.summary.textContent = `Thought for ${secs(thinking.last - thinking.start)}`;
+    thinking.node.classList.remove("running");
+  }
+  thinking = null;
+}
+
+function endBlocks() {
+  prose = null;
+  finishThinking();
+  tool = null;
+}
+
+function endSteps() {
+  endBlocks();
+  steps = null;
+}
+
+function stepsBox() {
+  if (!steps) steps = add(el("div", "item steps"));
+  return steps;
+}
+
+function addStep(node) {
+  node.classList.add("step");
+  stepsBox().appendChild(node);
+  scroll();
+  return node;
+}
+
+function esc(s) {
+  return s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+}
+
+const FILE_REF = /^[\w@./-]+\.[A-Za-z][A-Za-z0-9]{0,7}(?::\d+)?$/;
+
+const BARE_URL = /https?:\/\/[^\s<]+[^\s<.,;:!?)\]'"*]/g;
+
+function shortUrl(url) {
+  const plain = url.replace(/^https?:\/\//, "").replace(/\/$/, "");
+  if (plain.length <= 48) return plain;
+  try {
+    const u = new URL(url.replace(/&amp;/g, "&"));
+    const host = u.hostname.replace(/^www\./, "");
+    const last = u.pathname.split("/").filter(Boolean).pop() || "";
+    const tail = last.length > 36 ? `${last.slice(0, 35)}…` : last;
+    return tail ? `${host}/…/${tail}` : host;
+  } catch (_e) {
+    return `${plain.slice(0, 47)}…`;
+  }
+}
+
+function link(url, text) {
+  return `<a href="${url}" title="${url}">${text}</a>`;
+}
+
+function inline(s) {
+  const kept = [];
+  const keep = (html) => `\u0000${kept.push(html) - 1}\u0000`;
+  let t = esc(s);
+  t = t.replace(/`([^`]+)`/g, (_, code) =>
+    keep(FILE_REF.test(code) ? `<code><a class="file" href="#" data-path="${code}">${code}</a></code>` : `<code>${code}</code>`),
+  );
+  t = t.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (_, title, url) => keep(link(url, title)));
+  t = t.replace(BARE_URL, (url) => keep(link(url, shortUrl(url))));
+  t = t.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  t = t.replace(/(^|[^\w*])\*([^*\s][^*]*?)\*(?![\w*])/g, "$1<em>$2</em>");
+  t = t.replace(/(^|[^\w])_([^_\s][^_]*?)_(?!\w)/g, "$1<em>$2</em>");
+  return t.replace(/\u0000(\d+)\u0000/g, (_, i) => kept[Number(i)]);
+}
+
+function linkify(s) {
+  return esc(s).replace(BARE_URL, (url) => link(url, url));
+}
+
+function listHtml(items, from, depth) {
+  let html = "";
+  let i = from;
+  const ordered = items[from].ordered;
+  html += ordered ? "<ol>" : "<ul>";
+  while (i < items.length && items[i].depth >= depth) {
+    if (items[i].depth > depth) {
+      const [inner, next] = listHtml(items, i, items[i].depth);
+      html = /<\/li>$/.test(html) ? html.replace(/<\/li>$/, `${inner}</li>`) : html + inner;
+      i = next;
+      continue;
+    }
+    html += `<li>${inline(items[i].text)}</li>`;
+    i++;
+  }
+  html += ordered ? "</ol>" : "</ul>";
+  return [html, i];
+}
+
+function markdown(src) {
+  const out = [];
+  const lines = src.split("\n");
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (line.startsWith("```")) {
+      const body = [];
+      i++;
+      while (i < lines.length && !lines[i].startsWith("```")) body.push(lines[i++]);
+      i++;
+      out.push(`<pre><code>${esc(body.join("\n"))}</code></pre>`);
+    } else if (/^\s*([-*]|\d+[.)]) /.test(line)) {
+      const items = [];
+      while (i < lines.length && /^\s*([-*]|\d+[.)]) /.test(lines[i])) {
+        const m = lines[i++].match(/^(\s*)([-*]|\d+[.)]) (.*)$/);
+        items.push({ depth: Math.floor(m[1].replace(/\t/g, "  ").length / 2), ordered: /\d/.test(m[2]), text: m[3] });
+      }
+      const base = Math.min(...items.map((it) => it.depth));
+      for (const it of items) it.depth -= base;
+      let at = 0;
+      while (at < items.length) {
+        const [html, next] = listHtml(items, at, 0);
+        out.push(html);
+        at = next;
+      }
+    } else if (/^#{1,6} /.test(line)) {
+      out.push(`<h4>${inline(line.replace(/^#+ /, ""))}</h4>`);
+      i++;
+    } else if (line.trim() === "") {
+      i++;
+    } else {
+      const para = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() !== "" &&
+        !lines[i].startsWith("```") &&
+        !/^\s*([-*]|\d+[.)]) /.test(lines[i]) &&
+        !/^#{1,6} /.test(lines[i])
+      ) {
+        para.push(inline(lines[i++]));
+      }
+      out.push(`<p>${para.join("<br>")}</p>`);
+    }
+  }
+  return out.join("");
+}
+
+let renderQueued = false;
+function renderProse() {
+  if (renderQueued) return;
+  renderQueued = true;
+  requestAnimationFrame(() => {
+    renderQueued = false;
+    if (prose) {
+      prose.node.innerHTML = markdown(prose.raw);
+      addCodeCopy(prose.node);
+      scroll();
+    }
+  });
+}
+
+function setRunning(label) {
+  running.hidden = !label;
+  runningLabel.textContent = label || "";
+  if (label) {
+    log.after(running);
+    scroll();
+  }
+}
+
+function tick() {
+  const elapsed = busy && turnStart ? secs(Date.now() - turnStart) : "";
+  runningTime.textContent = elapsed ? ` · ${elapsed}` : "";
+  updateStatus();
+}
+
+function setBusy(b, at) {
+  busy = b;
+  send.innerHTML = b ? ICON_STOP : ICON_SEND;
+  send.title = b ? "Stop" : "Send";
+  send.setAttribute("aria-label", send.title);
+  send.classList.toggle("stop", b);
+  input.placeholder = b ? "Queue another message…" : "Ask oxio…";
+  clearInterval(timer);
+  timer = null;
+  if (b) {
+    turnStart = at || Date.now();
+    if (!runningLabel.textContent) setRunning("Working…");
+    if (!replaying) timer = setInterval(tick, 1000);
+  } else {
+    turnStart = 0;
+    setRunning("");
+  }
+  tick();
+}
+
+function updateStatus() {
+  modelChip.hidden = !model;
+  modelChip.textContent = model;
+  const parts = [];
+  if (busy && turnStart) parts.push(`⏱ ${secs(Date.now() - turnStart)}`);
+  if (tokens.input || tokens.output) parts.push(`↑${tokens.input} ↓${tokens.output} tokens`);
+  statusEl.textContent = parts.join(" · ");
+}
+
+function renderQueue() {
+  queueEl.textContent = "";
+  queued.forEach((text, i) => {
+    const row = el("div", "queued");
+    row.appendChild(el("span", "queued-label", "Queued"));
+    row.appendChild(el("span", "queued-text", text));
+    const x = el("button", "queued-x", "×");
+    x.title = "Remove from queue";
+    x.type = "button";
+    x.addEventListener("click", () => {
+      queued.splice(i, 1);
+      renderQueue();
+    });
+    row.appendChild(x);
+    queueEl.appendChild(row);
+  });
+}
+
+function sendNextQueued() {
+  if (busy || replaying || !queued.length) return;
+  const text = queued.shift();
+  renderQueue();
+  vscode.postMessage({ type: "prompt", text });
+}
+
+function onContext(m) {
+  ctxChip.hidden = !m.file;
+  if (!m.file) return;
+  const name = m.file.split(/[\\/]/).pop();
+  ctxChip.textContent = m.lines ? `${name} : ${m.lines}` : name;
+  ctxChip.classList.toggle("on", !!m.lines);
+  ctxChip.title = m.lines ? `Lines ${m.lines} of ${m.file} go with your next message` : `${m.file} (select lines to send them)`;
+}
+
+function grow() {
+  input.style.height = "auto";
+  input.style.height = `${Math.min(input.scrollHeight, 200)}px`;
+}
+
+function note(text, cls) {
+  endSteps();
+  add(el("div", `item note ${cls || ""}`, text));
+}
+
+function toolStep(summary) {
+  const node = el("div", "tool");
+  node.dataset.summary = summary;
+  const colon = summary.indexOf(": ");
+  const space = summary.indexOf(" ");
+  const cut = colon > 0 ? colon : space;
+  const name = cut > 0 ? summary.slice(0, cut) : summary;
+  const arg = cut > 0 ? summary.slice(cut + (colon > 0 ? 2 : 1)) : "";
+  const head = el("div", "tool-head");
+  head.appendChild(el("span", "tool-name", name));
+  if (arg) {
+    const a = el("span", "tool-arg");
+    a.innerHTML = FILE_REF.test(arg) ? `<a class="file" href="#" data-path="${esc(arg)}">${esc(arg)}</a>` : linkify(arg);
+    head.appendChild(a);
+  }
+  node.appendChild(head);
+  return node;
+}
+
+function toolOutput(node) {
+  let out = node.querySelector(".out-lines");
+  if (!out) {
+    const box = el("div", "out");
+    box.appendChild(el("span", "out-label", "OUT"));
+    out = el("div", "out-lines");
+    box.appendChild(out);
+    box.title = "Click to expand or collapse";
+    box.addEventListener("click", (e) => {
+      if (!e.target.closest("a")) box.classList.toggle("open");
+    });
+    node.appendChild(box);
+  }
+  return out;
+}
+
+function onNotice(m) {
+  for (const raw of m.text.split("\n")) {
+    const t = raw.trimStart();
+    if (t.startsWith("→ ")) {
+      endBlocks();
+      tool = addStep(toolStep(t.slice(2)));
+      tool.classList.add("running");
+    } else if (t.startsWith("✓ ") || t.startsWith("✗ ")) {
+      const ok = t.startsWith("✓");
+      const summary = t.slice(2);
+      if (!(tool && tool.dataset.summary === summary && tool.classList.contains("running"))) {
+        endBlocks();
+        tool = addStep(toolStep(summary));
+      }
+      tool.classList.remove("running");
+      tool.classList.add(ok ? "ok" : "failed");
+    } else if (t.startsWith("⎿ ")) {
+      if (tool) {
+        toolOutput(tool).insertAdjacentHTML("beforeend", `<div>${linkify(t.slice(2))}</div>`);
+        scroll();
+      } else {
+        note(t.slice(2));
+      }
+    } else if (t) {
+      note(t, m.level === "warn" ? "warn" : "");
+    }
+  }
+}
+
+function onApproval(m) {
+  endSteps();
+  setRunning("");
+  const card = el("div", "item approval");
+  card.dataset.id = m.id;
+  card.tabIndex = -1;
+  card.appendChild(el("div", "approval-head", `Allow ${m.summary}?`));
+  if (m.diff && m.diff.length) {
+    const pre = el("pre", "diff");
+    for (const [kind, line] of m.diff) {
+      const cls = kind === "+" ? "add" : kind === "-" ? "del" : kind === "#" ? "hunk" : "ctx";
+      const prefix = kind === "+" || kind === "-" ? kind : " ";
+      pre.appendChild(el("div", cls, `${prefix} ${line}`));
+    }
+    card.appendChild(pre);
+  }
+  const decide = (decision) => vscode.postMessage({ type: "approve", id: m.id, decision });
+  const choices = el("div", "approval-buttons");
+  const options = [
+    ["Allow", "once"],
+    ["Deny", "deny"],
+  ].map(([label, decision], i) => {
+    const b = el("button", "option");
+    b.type = "button";
+    b.appendChild(el("span", "option-key", String(i + 1)));
+    b.appendChild(el("span", "", label));
+    b.addEventListener("click", () => decide(decision));
+    choices.appendChild(b);
+    return { b, decision };
+  });
+  const instead = el("input", "own-answer");
+  instead.placeholder = "Tell oxio what to do instead, then Enter";
+  instead.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && instead.value.trim()) {
+      queued.unshift(instead.value.trim());
+      renderQueue();
+      decide("deny");
+    } else if (e.key === "Escape") {
+      card.focus();
+    }
+  });
+  choices.appendChild(instead);
+  choices.appendChild(el("div", "approval-hint", "1 or 2 to choose · ↑↓ and Enter · Esc denies"));
+  card.appendChild(choices);
+  add(card);
+  pendingApproval = { id: m.id, options, sel: 0, decide, card };
+  highlight();
+  if (!replaying) card.focus();
+}
+
+function highlight() {
+  if (!pendingApproval) return;
+  pendingApproval.options.forEach((o, i) => o.b.classList.toggle("selected", i === pendingApproval.sel));
+}
+
+function onDecided(m) {
+  if (pendingApproval && pendingApproval.id === m.id) pendingApproval = null;
+  const card = log.querySelector(`.approval[data-id="${m.id}"]`);
+  if (!card) return;
+  const choices = card.querySelector(".approval-buttons");
+  const allowed = m.decision !== "deny";
+  choices?.replaceWith(el("div", allowed ? "decided ok" : "decided fail", allowed ? "Allowed" : "Denied"));
+  if (allowed) setRunning("Working…");
+  if (!replaying) input.focus();
+}
+
+function onQuestion(m) {
+  endSteps();
+  setRunning("");
+  const card = el("div", "item question");
+  card.dataset.id = m.id;
+  card.appendChild(el("div", "approval-head", m.question));
+  const answers = el("div", "approval-buttons");
+  const answer = (text) => vscode.postMessage({ type: "answer", id: m.id, text });
+  for (const opt of m.options || []) {
+    const b = el("button", "secondary", opt);
+    b.addEventListener("click", () => answer(opt));
+    answers.appendChild(b);
+  }
+  const own = el("input", "own-answer");
+  own.placeholder = "Your answer, then Enter";
+  own.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && own.value.trim()) answer(own.value.trim());
+  });
+  const skip = el("button", "secondary", "Skip");
+  skip.addEventListener("click", () => answer(null));
+  answers.appendChild(own);
+  answers.appendChild(skip);
+  card.appendChild(answers);
+  add(card);
+  if (!replaying) own.focus();
+}
+
+function onAnswered(m) {
+  const card = log.querySelector(`.question[data-id="${m.id}"]`);
+  card?.querySelector(".approval-buttons")?.replaceWith(el("div", "decided", m.text === null ? "Skipped" : `↳ ${m.text}`));
+  setRunning("Working…");
+}
+
+function handle(m) {
+  switch (m.type) {
+    case "ready":
+      model = m.model || m.provider;
+      updateStatus();
+      break;
+    case "context":
+      onContext(m);
+      break;
+    case "user": {
+      endSteps();
+      dayDivider(m.at);
+      turnAnswer = [];
+      const wrap = el("div", "item user-wrap");
+      wrap.appendChild(el("div", "stamp", clock(m.at)));
+      answerStamped = false;
+      const node = el("div", "user");
+      node.appendChild(el("div", "user-text", m.text));
+      if (m.chip) node.appendChild(el("div", "chip", m.chip));
+      wrap.appendChild(node);
+      add(wrap);
+      setBusy(true, m.at);
+      break;
+    }
+    case "text":
+      if (!prose) {
+        endSteps();
+        prose = { raw: "", node: add(el("div", "item prose")) };
+        turnAnswer.push(prose);
+        if (!answerStamped) {
+          prose.node.dataset.stamp = clock(m.at);
+          answerStamped = true;
+        }
+      }
+      prose.raw += m.text;
+      renderProse();
+      break;
+    case "thinking":
+      if (!thinking) {
+        prose = null;
+        tool = null;
+        const d = el("details", "thinking");
+        const summary = el("summary", "", "Thinking…");
+        d.appendChild(summary);
+        const text = el("div", "thinking-text");
+        d.appendChild(text);
+        addStep(d).classList.add("running");
+        thinking = { node: d, text, summary, start: m.at || Date.now(), last: m.at || Date.now() };
+      }
+      thinking.text.textContent += m.text;
+      thinking.last = m.at || Date.now();
+      break;
+    case "notice":
+      onNotice(m);
+      break;
+    case "agent":
+      prose = null;
+      finishThinking();
+      addStep(el("div", "agent-line", `${m.agent}: ${m.text}`));
+      break;
+    case "usage":
+      tokens.input += m.input || 0;
+      tokens.output += m.output || 0;
+      updateStatus();
+      break;
+    case "approval":
+      onApproval(m);
+      break;
+    case "decided":
+      onDecided(m);
+      break;
+    case "question":
+      onQuestion(m);
+      break;
+    case "answered":
+      onAnswered(m);
+      break;
+    case "turn_end": {
+      const answer = turnAnswer
+        .map((p) => p.raw.trim())
+        .filter(Boolean)
+        .join("\n\n");
+      if (prose) {
+        prose.node.innerHTML = markdown(prose.raw);
+        addCodeCopy(prose.node);
+      }
+      endSteps();
+      if (answer) answerActions(answer);
+      turnAnswer = [];
+      if (m.error) note(m.error, "fail");
+      pendingApproval = null;
+      setBusy(false);
+      sendNextQueued();
+      break;
+    }
+    case "error":
+      note(m.message, "fail");
+      break;
+    case "exit":
+      note(`oxio stopped${m.code !== null ? ` (exit ${m.code})` : ""}${m.stderr ? `: ${m.stderr}` : ""}`, "fail");
+      setBusy(false);
+      break;
+    case "cleared":
+      log.textContent = "";
+      endSteps();
+      tokens = { input: 0, output: 0 };
+      lastDay = "";
+      turnAnswer = [];
+      queued = [];
+      pendingApproval = null;
+      renderQueue();
+      setBusy(false);
+      syncWelcome();
+      break;
+    case "replay":
+      log.textContent = "";
+      endSteps();
+      lastDay = "";
+      turnAnswer = [];
+      tokens = { input: 0, output: 0 };
+      pendingApproval = null;
+      replaying = true;
+      for (const item of m.items) handle(item);
+      replaying = false;
+      setBusy(busy, turnStart);
+      syncWelcome();
+      break;
+  }
+}
+
+window.addEventListener("message", (e) => handle(e.data));
+
+function submitInput() {
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = "";
+  grow();
+  if (busy) {
+    queued.push(text);
+    renderQueue();
+  } else {
+    vscode.postMessage({ type: "prompt", text });
+  }
+}
+
+document.getElementById("composer").addEventListener("submit", (e) => {
+  e.preventDefault();
+  if (busy) vscode.postMessage({ type: "cancel" });
+  else submitInput();
+});
+
+input.addEventListener("input", grow);
+
+input.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    submitInput();
+  }
+});
+
+// Keys for a pending approval, unless the user is typing in a text field.
+document.addEventListener("keydown", (e) => {
+  if (!pendingApproval) return;
+  const typing = /^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName || "");
+  if (typing) return;
+  const p = pendingApproval;
+  if (e.key === "1" || e.key === "2") {
+    e.preventDefault();
+    p.decide(p.options[Number(e.key) - 1].decision);
+  } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    p.sel = (p.sel + (e.key === "ArrowDown" ? 1 : p.options.length - 1)) % p.options.length;
+    highlight();
+  } else if (e.key === "Enter") {
+    e.preventDefault();
+    p.decide(p.options[p.sel].decision);
+  } else if (e.key === "Escape") {
+    e.preventDefault();
+    p.decide("deny");
+  }
+});
+
+log.addEventListener("click", (e) => {
+  const a = e.target.closest("a");
+  if (!a) return;
+  e.preventDefault();
+  if (a.classList.contains("file")) vscode.postMessage({ type: "open", path: a.dataset.path });
+  else if (a.href) vscode.postMessage({ type: "openExternal", url: a.href });
+});
+
+vscode.postMessage({ type: "loaded" });
+input.focus();

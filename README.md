@@ -145,6 +145,9 @@ the binary, so nothing is downloaded. Installing it needs the `code` command on 
 
 With the extension active:
 
+- The oxio icon in the editor title bar opens a chat panel in the sidebar. It runs your
+  installed oxio with your own config and shows tool calls as a timeline, file changes as an
+  approval card with the diff, and answers as markdown you can copy or open in an editor.
 - Text selected in the editor rides along with your next prompt, shown as a
   `Selected 12 lines from src/main.rs` chip.
 - A file change opens as a native VS Code diff. Accept it with `cmd+enter` or reject it with
