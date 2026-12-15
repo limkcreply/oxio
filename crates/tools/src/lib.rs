@@ -16,6 +16,7 @@ use base64::Engine as _;
 use oxio_core::{Ctx, OxioError, Result, Tool, ToolKind, ToolOutput, ToolSpec};
 
 pub mod docs;
+pub mod readonly;
 pub mod sandbox;
 use globset::GlobBuilder;
 use grep_regex::RegexMatcherBuilder;
@@ -1207,6 +1208,9 @@ impl Tool for Hinting {
     fn summarize(&self, input: &Value) -> String {
         self.inner.summarize(input)
     }
+    fn needs_approval(&self, input: &Value) -> bool {
+        self.inner.needs_approval(input)
+    }
     async fn call(&self, input: Value, ctx: &Ctx) -> Result<ToolOutput> {
         let out = self.inner.call(input, ctx).await?;
         if !out.is_error {
@@ -2001,6 +2005,10 @@ machine-wide answer.",
     }
     fn kind(&self) -> ToolKind {
         ToolKind::Write
+    }
+    fn needs_approval(&self, input: &Value) -> bool {
+        let cmd = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
+        !readonly::is_read_only(cmd)
     }
     fn summarize(&self, input: &Value) -> String {
         match one_line_arg(input, "command", 80) {

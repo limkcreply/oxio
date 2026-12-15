@@ -69,6 +69,12 @@ pub trait Tool: Send + Sync {
     fn summarize(&self, _input: &Value) -> String {
         self.spec().name
     }
+
+    /// Whether this particular call must wait for the user's approval. Only consulted
+    /// for write tools. A wrapper that does not forward it falls back to asking.
+    fn needs_approval(&self, _input: &Value) -> bool {
+        true
+    }
 }
 
 /// Where streamed events go during a turn (the UI, a channel, a log). The kernel

@@ -149,7 +149,13 @@ impl Tool for Guarded {
     fn summarize(&self, input: &Value) -> String {
         self.inner.summarize(input)
     }
+    fn needs_approval(&self, input: &Value) -> bool {
+        self.inner.needs_approval(input)
+    }
     async fn call(&self, input: Value, ctx: &Ctx) -> Result<ToolOutput> {
+        if !self.inner.needs_approval(&input) {
+            return self.inner.call(input, ctx).await;
+        }
         let name = self.inner.spec().name;
         // EVERY write asks - no blanket grant suppresses it. Create/edit/delete, our own
         // artifact or the user's file: all identical, all prompt. (A cached "always allow"
@@ -295,6 +301,9 @@ impl Tool for Checkpointing {
     }
     fn summarize(&self, input: &Value) -> String {
         self.inner.summarize(input)
+    }
+    fn needs_approval(&self, input: &Value) -> bool {
+        self.inner.needs_approval(input)
     }
     async fn call(&self, input: Value, ctx: &Ctx) -> Result<ToolOutput> {
         let name = self.inner.spec().name;
@@ -488,6 +497,64 @@ mod tests {
     }
 
     // --- permission gate ---
+
+    /// A write tool that says a call with `{"safe": true}` needs no approval.
+    struct SelectiveTool {
+        runs: AtomicUsize,
+    }
+    #[async_trait]
+    impl Tool for SelectiveTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "selective".into(),
+                description: "d".into(),
+                input_schema: json!({}),
+            }
+        }
+        fn kind(&self) -> ToolKind {
+            ToolKind::Write
+        }
+        fn needs_approval(&self, input: &Value) -> bool {
+            input.get("safe") != Some(&json!(true))
+        }
+        async fn call(&self, _input: Value, _ctx: &Ctx) -> Result<ToolOutput> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolOutput::ok("ran"))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_the_tool_marks_safe_runs_without_asking_and_others_still_ask() {
+        let tool = Arc::new(SelectiveTool {
+            runs: AtomicUsize::new(0),
+        });
+        let approver = Arc::new(CountingApprover {
+            asked: AtomicUsize::new(0),
+        });
+        let gated = Guarded::wrap(
+            Checkpointing::wrap(tool.clone(), SnapshotStore::new()),
+            approver.clone(),
+        );
+        gated
+            .call(json!({"safe": true}), &Ctx::default())
+            .await
+            .unwrap();
+        assert_eq!(approver.asked.load(Ordering::SeqCst), 0);
+        gated
+            .call(json!({"safe": false}), &Ctx::default())
+            .await
+            .unwrap();
+        assert_eq!(approver.asked.load(Ordering::SeqCst), 1);
+        assert_eq!(tool.runs.load(Ordering::SeqCst), 2);
+
+        let refused = Guarded::wrap(tool.clone(), Arc::new(DenyAll));
+        let out = refused
+            .call(json!({"safe": false}), &Ctx::default())
+            .await
+            .unwrap();
+        assert!(out.is_error);
+        assert_eq!(tool.runs.load(Ordering::SeqCst), 2);
+    }
 
     #[tokio::test]
     async fn read_tool_passes_through_ungated() {
