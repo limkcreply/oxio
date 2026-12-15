@@ -23,6 +23,9 @@ pub use tui::run_tui;
 /// Editor selection bridge (VS Code and any editor extension that serves the selection).
 pub mod ide;
 
+mod headless;
+pub use headless::run_stream_json;
+
 /// Interactive entry point: the ratatui TUI when built with `tui` (the default),
 /// otherwise the legacy line REPL. `main` calls this and stays feature-agnostic.
 pub async fn run_interactive(

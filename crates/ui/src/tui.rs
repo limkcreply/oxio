@@ -138,6 +138,40 @@ fn hanging_indent(text: &str) -> usize {
     }
 }
 
+/// `[title](https://…)` becomes `title (https://…)` before wrapping, so a link split
+/// across rows still reads, and the terminal can still detect the URL.
+fn unlink(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("](http") {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('[') {
+        let after = &rest[open + 1..];
+        let link = after.find("](").and_then(|mid| {
+            let url_part = &after[mid + 2..];
+            let close = url_part.find(')')?;
+            let url = &url_part[..close];
+            let title = &after[..mid];
+            (url.starts_with("http") && !title.contains('['))
+                .then(|| (title, url, mid + 2 + close + 1))
+        });
+        match link {
+            Some((title, url, used)) => {
+                out.push_str(&rest[..open]);
+                out.push_str(&format!("{title} ({url})"));
+                rest = &after[used..];
+            }
+            None => {
+                out.push_str(&rest[..=open]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
 fn wrap_hanging(text: &str, width: usize) -> Vec<String> {
     let first = wrap_text(text, width);
     let indent = hanging_indent(text);
@@ -1766,7 +1800,7 @@ async fn event_loop(
                 // A row with a background (the user-prompt bar) is padded to full width
                 // so the highlight spans the pane, not just the glyphs. Plain rows aren't.
                 let pad = r.style.bg.is_some();
-                for mut piece in wrap_hanging(&r.text, width) {
+                for mut piece in wrap_hanging(&unlink(&r.text), width) {
                     if pad {
                         let len = piece.chars().count();
                         if len < width {
@@ -3509,6 +3543,16 @@ mod tests {
         ]);
         assert_eq!(got, vec!["", "answer", "", "more", "", "(session cleared)"]);
         assert!(!got.windows(2).any(|w| w[0].is_empty() && w[1].is_empty()));
+    }
+
+    #[test]
+    fn markdown_links_read_as_title_then_url() {
+        assert_eq!(
+            super::unlink("- [AA Briefing: Dec. 12](https://aa.com.tr/x) and more"),
+            "- AA Briefing: Dec. 12 (https://aa.com.tr/x) and more"
+        );
+        assert_eq!(super::unlink("see [a](b) and [x]"), "see [a](b) and [x]");
+        assert_eq!(super::unlink("no links here"), "no links here");
     }
 
     #[test]

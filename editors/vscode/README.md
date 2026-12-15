@@ -1,9 +1,25 @@
 # oxio VS Code companion
 
-Connects the oxio CLI running in VS Code's integrated terminal to the editor, so oxio can read
-what you have selected and show file changes as a native diff.
+oxio in VS Code: a chat panel in the sidebar, plus a link to the oxio CLI in the integrated
+terminal so it can read what you have selected and show file changes as a native diff.
 
 ## What it does
+
+**Chat panel.** Click the oxio icon in the editor title bar to open the chat in the right
+sidebar (the left activity bar before VS Code 1.106). It runs the oxio already installed on your
+machine with your own config and models, in the folder you have open.
+
+- Answers stream in as markdown, with links, code blocks and file paths you can click to open.
+- Thinking and tool calls show as a timeline. A step blinks while it runs and turns green or red
+  when it finishes, and tool output sits in a short box you can expand.
+- File changes wait for your approval. The card shows the diff, and you answer with `1` (allow),
+  `2` (deny), the arrow keys and Enter, or Esc. You can also type what to do instead.
+- Select code in the editor and it goes with your next message.
+- Messages typed while oxio works are queued and sent in order.
+- Each answer can be copied or opened in an editor as markdown.
+- The `+` button in the panel starts a new chat.
+
+If VS Code cannot find oxio, set `oxio.path` to the binary.
 
 **Selection as context.** Select code, send a prompt in oxio, and the selection goes with it,
 shown as a `Selected 12 lines from src/main.rs` chip. Nothing selected, or no extension running,
@@ -54,7 +70,11 @@ For working on the extension itself. Requires Node dependencies (the MCP SDK and
 
 To build the `.vsix` the release pipeline embeds: `npx @vscode/vsce package -o oxio.vsix`.
 
+The chat panel starts `oxio --stream-json`, which reads and writes one JSON object per line on
+stdin and stdout, and renders those events in a webview.
+
 ## Scope
 
 The MCP server binds to `127.0.0.1` only and serves the current selection and the diff decision
-to local clients. It exposes nothing else.
+to local clients. The chat panel talks to a local oxio process over its stdin and stdout. Neither
+exposes anything else.

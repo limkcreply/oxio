@@ -25,6 +25,10 @@ struct Cli {
     /// Resume a past session. Bare picks from a list, or `--resume <id>` loads one by id.
     #[arg(long = "resume", num_args = 0..=1, default_missing_value = "")]
     resume: Option<String>,
+    /// Run without the terminal screen, one JSON object per line on stdin and stdout.
+    /// Used by the VS Code chat panel.
+    #[arg(long = "stream-json")]
+    stream_json: bool,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -370,6 +374,7 @@ async fn main() -> anyhow::Result<()> {
                 ),
             }
         }
+        None if cli.stream_json => ui::run_stream_json(&cfg).await?,
         None => {
             if cli.prompt.is_empty() {
                 // Onboarding fires ONLY on a genuinely empty config (no providers at all) -
