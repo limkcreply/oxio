@@ -1979,6 +1979,9 @@ impl Tool for BashTool {
 {}. Use for builds, tests, git, and anything without a dedicated tool. Set `background:true` for a \
 long-running command - it returns a task id you poll with `task_output`. Prefer the dedicated tools \
 when they fit.\n\
+For GitHub (repos, pull requests, issues, commits, releases, any github.com URL) use `gh`, or \
+`curl -s https://api.github.com/...` when `gh` is not installed. The API is the source of record for \
+GitHub, web search is not.\n\
 To LOCATE a file/resource machine-wide: try an index first for a fast hit (`mdfind -name X` on macOS, \
 `locate X` on Linux, `where /R C:\\ X` or `Get-ChildItem -Recurse -Filter X` on Windows), then on \
 macOS/Linux `find / -iname '*X*' 2>/dev/null` is the DEFINITIVE check - it's the only thing that \
@@ -2632,7 +2635,10 @@ impl Tool for WebSearch {
             name: "web_search".into(),
             description:
                 "Search the web and return the top results (title, URL, snippet). Requires a \
-configured search backend; if none is set the tool returns setup instructions."
+configured search backend; if none is set the tool returns setup instructions. Results are a sample \
+of what a search engine indexed, so an empty or thin result never proves something does not exist. \
+For GitHub (repos, pull requests, issues, commits, releases) use `gh` or the GitHub API through \
+`bash` instead."
                     .into(),
             input_schema: json!({
                 "type": "object",
