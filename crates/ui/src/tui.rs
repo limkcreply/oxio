@@ -1650,7 +1650,7 @@ async fn event_loop(
         if let Some(sel) = &selection {
             app.push(format!("  {}", sel.chip()), App::dim());
         }
-        let mut images: Vec<String> = app.pending_images.drain(..).collect();
+        let mut images: Vec<String> = std::mem::take(&mut app.pending_images);
         let mut turn_text = text.clone();
         if let Some(sel) = &selection {
             turn_text = format!("{}{}", sel.context_block(), turn_text);

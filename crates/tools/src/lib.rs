@@ -789,10 +789,7 @@ fn is_resource_probe(cmd: &str) -> bool {
         }
     }
     // Python import probe: `python -c "import X"`.
-    if (toks.contains(&"python") || toks.contains(&"python3")) && cmd.contains("import ") {
-        return true;
-    }
-    false
+    (toks.contains(&"python") || toks.contains(&"python3")) && cmd.contains("import ")
 }
 
 /// Appended to a cloud/remote LOG query that came back with ZERO entries. The whole point:
@@ -3694,6 +3691,9 @@ mod tests {
             .await
             .unwrap();
         assert!(miss.is_error);
+        let _ = std::fs::remove_file(&p);
+    }
+
     #[test]
     fn expand_tilde_resolves_home_and_leaves_the_rest() {
         let home = dirs::home_dir().unwrap();
@@ -3724,9 +3724,6 @@ mod tests {
         std::fs::remove_file(&p).unwrap();
         assert!(!out.is_error, "{}", out.content);
         assert!(out.content.contains("tilde ok"));
-    }
-
-        let _ = std::fs::remove_file(&p);
     }
 
     #[tokio::test]
