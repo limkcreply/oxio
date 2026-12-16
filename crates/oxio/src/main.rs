@@ -638,9 +638,16 @@ async fn doctor(cfg: &Config) -> anyhow::Result<()> {
                 }
             }
             // Skills: on-disk SKILL.md (oxio paths) + config-inline, merged.
+            let searched = |sub: &str| {
+                ui::search_dirs(sub)
+                    .iter()
+                    .map(|d| d.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
             let skills = ui::resolve_skills(cfg);
             if skills.is_empty() {
-                println!("skills: (none)");
+                println!("skills: (none) - searched {}", searched("skills"));
             } else {
                 println!("skills: {} discovered", skills.len());
                 for (name, s) in &skills {
@@ -650,11 +657,15 @@ async fn doctor(cfg: &Config) -> anyhow::Result<()> {
             }
             // Agents: named `[agents.<name>]` sub-agents, each with its bound skills
             // (the agent->skill map), tool scope, and permission mode.
-            if cfg.agents.is_empty() {
-                println!("agents: (none)");
+            let agents = ui::resolve_agents(cfg);
+            if agents.is_empty() {
+                println!(
+                    "agents: (none) - searched {} and [agents] in config",
+                    searched("agents")
+                );
             } else {
-                println!("agents: {} configured", cfg.agents.len());
-                for (name, a) in &cfg.agents {
+                println!("agents: {} found", agents.len());
+                for (name, a) in &agents {
                     let sk = match a.skills.as_ref() {
                         Some(s) if !s.is_empty() => s.join(", "),
                         _ => "-".to_string(),

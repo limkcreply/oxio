@@ -2807,6 +2807,7 @@ dependencies = [
  "config",
  "context",
  "crossterm",
+ "dirs",
  "futures",
  "lsp",
  "mcp",
