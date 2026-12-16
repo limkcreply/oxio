@@ -18,7 +18,7 @@ pub mod types;
 
 pub use ctx::Ctx;
 pub use kernel::{Hook, Kernel, Outcome, TurnState};
-pub use registry::{Registry, SharedTools};
+pub use registry::{Registry, SharedTools, UnknownToolHint};
 pub use traits::{Module, NullSink, Observer, Provider, StreamSink, Tool, ToolKind, Transformer};
 pub use types::{
     Content, Message, NoticeLevel, OxioError, Params, Request, Response, Result, Role, StopReason,

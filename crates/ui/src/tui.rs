@@ -1476,10 +1476,9 @@ pub async fn run_tui(
         app.push(format!("  cwd    {cwd}"), info);
         // MCP servers connect in the BACKGROUND now (the input box is already usable) - show
         // a connecting line; each server's result lands live below as it resolves (mcp_rx).
-        let _ = &ctl.mcp_status; // (populated only on the synchronous doctor/one-shot path)
-                                 // Count every connection that will report a status line below: the configured servers plus
-                                 // the editor bridge when one is present. Derived, never hardcoded, so it tracks the real
-                                 // total as servers are added.
+        // Count every connection that will report a status line below: the configured servers plus
+        // the editor bridge when one is present. Derived, never hardcoded, so it tracks the real
+        // total as servers are added.
         let ide_conn = cfg!(feature = "mcp") && crate::ide::ide_mcp_url().is_some();
         let pending_conns = cfg.mcp.len() + usize::from(ide_conn);
         if pending_conns > 0 {

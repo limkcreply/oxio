@@ -247,7 +247,13 @@ impl Kernel {
                 // back to the model, NOT a turn abort. Only cancellation/timeout
                 // abort the turn.
                 let (content, ok) = match tool {
-                    None => (format!("tool error: unknown tool '{}'", call.name), false),
+                    None => (
+                        format!(
+                            "tool error: {}",
+                            self.registry.explain_unknown_tool(&call.name)
+                        ),
+                        false,
+                    ),
                     Some(tool) => match guard(ctx, tool.call(call.arguments.clone(), ctx)).await {
                         Ok(out) => {
                             let ok = !out.is_error;

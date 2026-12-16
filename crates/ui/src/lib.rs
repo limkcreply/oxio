@@ -26,6 +26,9 @@ pub mod ide;
 mod headless;
 pub use headless::run_stream_json;
 
+mod mcp_state;
+pub use mcp_state::{McpState, ServerState};
+
 /// Interactive entry point: the ratatui TUI when built with `tui` (the default),
 /// otherwise the legacy line REPL. `main` calls this and stays feature-agnostic.
 pub async fn run_interactive(
@@ -205,6 +208,7 @@ impl Transformer for ImageExpander {
 struct SystemPrompt {
     text: String,
     mcp_brief: Option<Arc<std::sync::Mutex<String>>>,
+    mcp_state: McpState,
 }
 
 #[async_trait]
@@ -215,7 +219,7 @@ impl Transformer for SystemPrompt {
             .as_ref()
             .and_then(|b| b.lock().ok().map(|s| s.clone()))
             .unwrap_or_default();
-        let full = if brief.trim().is_empty() {
+        let mut full = if brief.trim().is_empty() {
             self.text.clone()
         } else {
             format!(
@@ -223,6 +227,10 @@ impl Transformer for SystemPrompt {
                 self.text
             )
         };
+        let servers = self.mcp_state.summary();
+        if !servers.is_empty() {
+            full.push_str(&format!("\n\n# MCP servers (live)\n{servers}"));
+        }
         // Ensure exactly one system message, at the front, equal to the current `full`.
         match state.messages.iter_mut().find(|m| m.role == Role::System) {
             Some(m) => *m = Message::text(Role::System, full),
@@ -718,9 +726,8 @@ pub struct LiveControls {
     /// Thinking mode, read by `ThinkingToggle` each turn: 0 = auto (model default,
     /// send nothing), 1 = force on, 2 = force off. `/think` writes it.
     pub thinking: Arc<std::sync::atomic::AtomicU8>,
-    /// MCP server connection outcomes at startup: `(name, Ok(tool_count) | Err(reason))`.
-    /// The UI renders these as connected/offline status lines.
-    pub mcp_status: Vec<(String, Result<usize, String>)>,
+    /// Live per-server MCP state (connecting / ready / failed).
+    pub mcp_state: McpState,
     /// Runtime MCP control for the `/mcp` command: connect/disconnect servers live.
     #[cfg(feature = "mcp")]
     pub mcp: Option<McpConnector>,
@@ -877,14 +884,16 @@ pub struct McpConnector {
     approver: Arc<dyn Approver>,
     elicit: Option<mcp::Elicit>,
     brief: Arc<std::sync::Mutex<String>>,
+    state: McpState,
 }
 
 #[cfg(feature = "mcp")]
 impl McpConnector {
     /// Connect a server from its stored config, hot-adding its tools. Returns the tool count.
     pub async fn connect(&self, name: &str, sc: &config::McpServerCfg) -> Result<usize, String> {
+        self.state.connecting(name);
         let wire = mcp_wire_cfg(name, sc);
-        mcp_connect_one(
+        let outcome = mcp_connect_one(
             &self.tools_handle,
             &self.approver,
             self.elicit.clone(),
@@ -892,10 +901,13 @@ impl McpConnector {
             name,
             &wire,
         )
-        .await
+        .await;
+        self.state.finish(name, &outcome, &self.tools_handle);
+        outcome
     }
     /// Drop a server's tools from the live registry (disconnect).
     pub fn disconnect(&self, name: &str) {
+        self.state.remove(name);
         oxio_core::Registry::swap_server_tools(
             &self.tools_handle,
             &format!("{name}__"),
@@ -904,30 +916,98 @@ impl McpConnector {
     }
 }
 
-/// Connect each configured MCP server in the BACKGROUND and hot-add its tools to the live
-/// registry as it lands - the standard async-connect pattern (the UI renders immediately;
-/// tools appear when ready). Each outcome streams to `status` for the UI to show in place.
-/// Spawned detached by `build_kernel` for the TUI path.
+/// Applies `[mcp]` edits to config.toml at the start of the next turn: new or changed
+/// servers connect, removed ones disconnect. No restart needed.
 #[cfg(feature = "mcp")]
-async fn connect_mcp_deferred(
-    servers: Vec<(String, mcp::McpServerCfg)>,
-    approver: Arc<dyn Approver>,
-    tools_handle: oxio_core::SharedTools,
-    brief: Arc<std::sync::Mutex<String>>,
-    elicit: Option<mcp::Elicit>,
-    status: tokio::sync::mpsc::UnboundedSender<(String, Result<usize, String>)>,
-) {
-    for (name, scfg) in servers {
-        let outcome = mcp_connect_one(
-            &tools_handle,
-            &approver,
-            elicit.clone(),
-            &brief,
-            &name,
-            &scfg,
-        )
-        .await;
-        let _ = status.send((name, outcome));
+struct McpConfigWatch {
+    conn: McpConnector,
+    seen: std::sync::Mutex<(Option<std::time::SystemTime>, McpFingerprints)>,
+}
+
+#[cfg(feature = "mcp")]
+type McpFingerprints = std::collections::BTreeMap<String, String>;
+
+#[cfg(feature = "mcp")]
+fn mcp_fingerprints(cfg: &Config) -> McpFingerprints {
+    cfg.mcp
+        .iter()
+        .map(|(n, s)| (n.clone(), serde_json::to_string(s).unwrap_or_default()))
+        .collect()
+}
+
+#[cfg(feature = "mcp")]
+fn config_mtime() -> Option<std::time::SystemTime> {
+    std::fs::metadata(config::config_path())
+        .and_then(|m| m.modified())
+        .ok()
+}
+
+#[cfg(feature = "mcp")]
+impl McpConfigWatch {
+    fn new(conn: McpConnector, cfg: &Config) -> Self {
+        Self {
+            conn,
+            seen: std::sync::Mutex::new((config_mtime(), mcp_fingerprints(cfg))),
+        }
+    }
+
+    /// Servers to connect and to drop, going from `old` to `new`. A name new to the file
+    /// but already tracked (e.g. connected by `/mcp add`) is left alone.
+    fn diff(
+        old: &McpFingerprints,
+        new: &McpFingerprints,
+        tracked: &dyn Fn(&str) -> bool,
+    ) -> (Vec<String>, Vec<String>) {
+        let connect = new
+            .iter()
+            .filter(|(n, fp)| match old.get(*n) {
+                Some(prev) => prev != *fp,
+                None => !tracked(n),
+            })
+            .map(|(n, _)| n.clone())
+            .collect();
+        let drop = old
+            .keys()
+            .filter(|n| !new.contains_key(*n))
+            .cloned()
+            .collect();
+        (connect, drop)
+    }
+}
+
+#[cfg(feature = "mcp")]
+#[async_trait]
+impl Transformer for McpConfigWatch {
+    async fn transform(&self, _hook: Hook, _state: &mut TurnState) -> CoreResult<()> {
+        let mtime = config_mtime();
+        let mut seen = self.seen.lock().expect("mcp watch lock");
+        if mtime == seen.0 {
+            return Ok(());
+        }
+        seen.0 = mtime;
+        let cfg = match config::load() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("config.toml changed but did not load, [mcp] edits not applied: {e}");
+                return Ok(());
+            }
+        };
+        let now = mcp_fingerprints(&cfg);
+        let snap = self.conn.state.snapshot();
+        let (connect, drop) = Self::diff(&seen.1, &now, &|n| snap.contains_key(n));
+        for name in drop {
+            self.conn.disconnect(&name);
+        }
+        for name in connect {
+            let sc = cfg.mcp[&name].clone();
+            self.conn.state.connecting(&name);
+            let conn = self.conn.clone();
+            tokio::spawn(async move {
+                let _ = conn.connect(&name, &sc).await;
+            });
+        }
+        seen.1 = now;
+        Ok(())
     }
 }
 
@@ -1086,10 +1166,7 @@ pub async fn build_kernel(
     // now, or in the background). `SystemPrompt` injects the CURRENT brief each turn, so a
     // server that connects after the first turn still gets its brief into context.
     let mcp_brief = Arc::new(std::sync::Mutex::new(String::new()));
-    // MCP status: populated synchronously for the None (doctor/one-shot/REPL) path; for the
-    // TUI (deferred) path it streams over `mcp_status_tx` instead and this stays empty.
-    #[allow(unused_mut)]
-    let mut mcp_status: Vec<(String, Result<usize, String>)> = Vec::new();
+    let mcp_state = McpState::default();
     // Runtime MCP control (built inside the mcp block where the pieces are in scope), moved
     // into LiveControls so `/mcp` can connect/disconnect servers live. Assigned once in the
     // block below (which always runs under the mcp feature).
@@ -1121,60 +1198,34 @@ pub async fn build_kernel(
             });
             e
         });
-        // One transport-config snapshot, shared by both paths.
-        let servers: Vec<(String, mcp::McpServerCfg)> = cfg
-            .mcp
-            .iter()
-            .map(|(name, sc)| (name.clone(), mcp_wire_cfg(name, sc)))
-            .collect();
-
-        let ide_status_tx = mcp_status_tx.clone();
-        if let Some(tx) = mcp_status_tx {
-            // DEFERRED (TUI): connect in the background so the input box renders immediately,
-            // instead of blocking on every handshake. Tools hot-add to the live registry as
-            // each server lands (same `<name>__` prefix + gate); status streams to `tx`.
-            if !servers.is_empty() {
-                tokio::spawn(connect_mcp_deferred(
-                    servers,
-                    approver.clone(),
-                    reg.tools_handle(),
-                    mcp_brief.clone(),
-                    elicit.clone(),
-                    tx,
-                ));
-            }
-        } else {
-            // SYNCHRONOUS: doctor/one-shot/REPL want the full result (and the injected
-            // server-instructions brief) before running.
-            for (name, scfg) in &servers {
-                let on_change: mcp::ToolPublish = {
-                    let handle = reg.tools_handle();
-                    let approver = approver.clone();
-                    let prefix = format!("{name}__");
-                    Arc::new(move |fresh: Vec<Arc<dyn oxio_core::Tool>>| {
-                        let gated: Vec<Arc<dyn oxio_core::Tool>> = fresh
-                            .into_iter()
-                            .map(|t| Guarded::wrap(t, approver.clone()))
-                            .collect();
-                        oxio_core::Registry::swap_server_tools(&handle, &prefix, gated);
-                    })
-                };
-                match mcp::load_server(name, scfg, Some(on_change), elicit.clone()).await {
-                    Ok(loaded) => {
-                        mcp_status.push((name.clone(), Ok(loaded.tools.len())));
-                        if let Some(ins) = loaded.instructions.filter(|s| !s.trim().is_empty()) {
-                            if let Ok(mut b) = mcp_brief.lock() {
-                                b.push_str(&format!("\n## {name}\n{ins}\n"));
-                            }
-                        }
-                        for t in loaded.tools {
-                            reg.add_tool(Guarded::wrap(t, approver.clone()));
-                        }
-                    }
-                    Err(e) => mcp_status.push((name.clone(), Err(e))),
+        let conn = McpConnector {
+            tools_handle: reg.tools_handle(),
+            approver: approver.clone(),
+            elicit,
+            brief: mcp_brief.clone(),
+            state: mcp_state.clone(),
+        };
+        // Every mode connects in the background; state answers for a server until it lands.
+        for (name, sc) in &cfg.mcp {
+            mcp_state.connecting(name);
+            let (conn, tx, name, sc) = (
+                conn.clone(),
+                mcp_status_tx.clone(),
+                name.clone(),
+                sc.clone(),
+            );
+            tokio::spawn(async move {
+                let outcome = conn.connect(&name, &sc).await;
+                if let Some(tx) = tx {
+                    let _ = tx.send((name, outcome));
                 }
-            }
+            });
         }
+        reg.add_transformer(
+            Hook::PreTurn,
+            Arc::new(McpConfigWatch::new(conn.clone(), cfg)),
+        );
+        let ide_status_tx = mcp_status_tx.clone();
         // Editor bridge: when an editor extension is present (OXIO_IDE_PORT set), connect to its
         // loopback MCP server in the background. Its `ide/contextUpdate` notifications flow to the
         // shared store (read at submit for the selection chip); its tools stay on the anchored
@@ -1195,12 +1246,7 @@ pub async fn build_kernel(
                 }
             });
         }
-        mcp_conn = Some(McpConnector {
-            tools_handle: reg.tools_handle(),
-            approver: approver.clone(),
-            elicit,
-            brief: mcp_brief.clone(),
-        });
+        mcp_conn = Some(conn);
     }
     #[cfg(not(feature = "mcp"))]
     let _ = mcp_status_tx;
@@ -1211,8 +1257,14 @@ pub async fn build_kernel(
         Arc::new(SystemPrompt {
             text: system_prompt.clone(),
             mcp_brief: Some(mcp_brief.clone()),
+            mcp_state: mcp_state.clone(),
         }),
     );
+    {
+        let st = mcp_state.clone();
+        reg.set_unknown_tool_hint(Arc::new(move |name| st.explain(name)));
+    }
+    reg.add_tool(Arc::new(mcp_state::McpStatusTool(mcp_state.clone())));
     // Expand ⟦img:PATH⟧ markers (dropped/pasted images) into inline Content::Image.
     reg.add_transformer(Hook::PreTurn, Arc::new(ImageExpander));
     // Cheap deterministic loop guard: reset per turn (PreTurn), check each model
@@ -1477,7 +1529,7 @@ context in `task`."
         LiveControls {
             provider: swap,
             thinking,
-            mcp_status,
+            mcp_state,
             #[cfg(feature = "mcp")]
             mcp: mcp_conn,
         },
@@ -1902,6 +1954,7 @@ async fn run_sub_kernel(
         Arc::new(SystemPrompt {
             text: system_prompt,
             mcp_brief: None,
+            mcp_state: McpState::default(),
         }),
     );
     let lg = Arc::new(LoopGuard::default());
@@ -3636,6 +3689,34 @@ fn handle_slash(cmd: &str, cfg: &Config) -> bool {
         other => println!("unknown command: /{other} (try /help)"),
     }
     false
+}
+
+#[cfg(test)]
+#[cfg(all(test, feature = "mcp"))]
+mod mcp_watch_tests {
+    use super::{McpConfigWatch, McpFingerprints};
+
+    fn fp(pairs: &[(&str, &str)]) -> McpFingerprints {
+        pairs
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn diff_connects_new_and_changed_and_drops_removed() {
+        let old = fp(&[("keep", "a"), ("change", "b"), ("gone", "c")]);
+        let new = fp(&[
+            ("keep", "a"),
+            ("change", "B"),
+            ("added", "d"),
+            ("viacmd", "e"),
+        ]);
+        let (mut connect, drop) = McpConfigWatch::diff(&old, &new, &|n: &str| n == "viacmd");
+        connect.sort();
+        assert_eq!(connect, ["added", "change"]);
+        assert_eq!(drop, ["gone"]);
+    }
 }
 
 #[cfg(test)]

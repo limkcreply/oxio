@@ -13,12 +13,17 @@ use crate::traits::{Module, Observer, Provider, Tool, Transformer};
 /// `add_tool`; runtime swaps go through [`Registry::swap_server_tools`].
 pub type SharedTools = Arc<RwLock<HashMap<String, Arc<dyn Tool>>>>;
 
+/// Explains a call to a tool that is not registered (e.g. its MCP server is still
+/// connecting), or `None` for a plain unknown tool.
+pub type UnknownToolHint = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 #[derive(Default)]
 pub struct Registry {
     pub(crate) providers: Vec<Arc<dyn Provider>>,
     pub(crate) tools: SharedTools,
     pub(crate) observers: Vec<Arc<dyn Observer>>,
     pub(crate) transformers: Vec<(Hook, Arc<dyn Transformer>)>,
+    pub(crate) unknown_tool_hint: Option<UnknownToolHint>,
 }
 
 impl Registry {
@@ -68,6 +73,18 @@ impl Registry {
         self
     }
 
+    pub fn set_unknown_tool_hint(&mut self, hint: UnknownToolHint) -> &mut Self {
+        self.unknown_tool_hint = Some(hint);
+        self
+    }
+
+    pub(crate) fn explain_unknown_tool(&self, name: &str) -> String {
+        self.unknown_tool_hint
+            .as_ref()
+            .and_then(|h| h(name))
+            .unwrap_or_else(|| format!("unknown tool '{name}'"))
+    }
+
     /// Install a feature module (which adds its own providers/tools/etc.).
     pub fn install(&mut self, module: Box<dyn Module>) -> &mut Self {
         module.register(self);
@@ -76,5 +93,25 @@ impl Registry {
 
     pub(crate) fn tool(&self, name: &str) -> Option<Arc<dyn Tool>> {
         self.tools.read().expect("tools lock").get(name).cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_tool_uses_the_hint_then_falls_back() {
+        let mut reg = Registry::new();
+        assert_eq!(reg.explain_unknown_tool("x__y"), "unknown tool 'x__y'");
+        reg.set_unknown_tool_hint(Arc::new(|n: &str| {
+            n.starts_with("rag__")
+                .then(|| "rag is still connecting".to_string())
+        }));
+        assert_eq!(
+            reg.explain_unknown_tool("rag__search"),
+            "rag is still connecting"
+        );
+        assert_eq!(reg.explain_unknown_tool("other"), "unknown tool 'other'");
     }
 }
