@@ -198,6 +198,8 @@ impl Kernel {
                 return Err(OxioError::Cancelled);
             }
 
+            // Tools can appear mid-turn (an MCP server finishing its connect).
+            state.tools = self.tool_specs();
             self.at(Hook::PreModel, &mut state, sink).await?;
 
             let req = Request {

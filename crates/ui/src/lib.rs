@@ -916,8 +916,9 @@ impl McpConnector {
     }
 }
 
-/// Applies `[mcp]` edits to config.toml at the start of the next turn: new or changed
-/// servers connect, removed ones disconnect. No restart needed.
+/// Applies `[mcp]` edits to config.toml before each turn and after each tool call: new or
+/// changed servers connect (waited on, so their tools are usable at once), removed ones
+/// disconnect. No restart needed.
 #[cfg(feature = "mcp")]
 struct McpConfigWatch {
     conn: McpConnector,
@@ -979,17 +980,32 @@ impl McpConfigWatch {
 #[async_trait]
 impl Transformer for McpConfigWatch {
     async fn transform(&self, _hook: Hook, _state: &mut TurnState) -> CoreResult<()> {
+        if self.apply() {
+            self.conn
+                .state
+                .wait_settled(std::time::Duration::from_secs(10))
+                .await;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "mcp")]
+impl McpConfigWatch {
+    /// Applies a changed config; true when servers were set connecting.
+    fn apply(&self) -> bool {
         let mtime = config_mtime();
         let mut seen = self.seen.lock().expect("mcp watch lock");
         if mtime == seen.0 {
-            return Ok(());
+            return false;
         }
+        let mut connecting = false;
         seen.0 = mtime;
         let cfg = match config::load() {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("config.toml changed but did not load, [mcp] edits not applied: {e}");
-                return Ok(());
+                return false;
             }
         };
         let now = mcp_fingerprints(&cfg);
@@ -1005,9 +1021,10 @@ impl Transformer for McpConfigWatch {
             tokio::spawn(async move {
                 let _ = conn.connect(&name, &sc).await;
             });
+            connecting = true;
         }
         seen.1 = now;
-        Ok(())
+        connecting
     }
 }
 
@@ -1221,10 +1238,9 @@ pub async fn build_kernel(
                 }
             });
         }
-        reg.add_transformer(
-            Hook::PreTurn,
-            Arc::new(McpConfigWatch::new(conn.clone(), cfg)),
-        );
+        let watch = Arc::new(McpConfigWatch::new(conn.clone(), cfg));
+        reg.add_transformer(Hook::PreTurn, watch.clone());
+        reg.add_transformer(Hook::PostTool, watch);
         let ide_status_tx = mcp_status_tx.clone();
         // Editor bridge: when an editor extension is present (OXIO_IDE_PORT set), connect to its
         // loopback MCP server in the background. Its `ide/contextUpdate` notifications flow to the

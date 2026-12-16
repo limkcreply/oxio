@@ -136,3 +136,86 @@ async fn deadline_times_out_a_slow_provider() {
     let err = kernel.run_turn("hi", &ctx, &NullSink).await.unwrap_err();
     assert!(matches!(err, OxioError::Timeout));
 }
+
+struct SeesTools {
+    inner: StubProvider,
+    seen: Arc<Mutex<Vec<Vec<String>>>>,
+}
+
+#[async_trait]
+impl oxio_core::traits::Provider for SeesTools {
+    fn name(&self) -> &str {
+        "sees-tools"
+    }
+    async fn complete(
+        &self,
+        req: oxio_core::Request,
+        ctx: &Ctx,
+    ) -> oxio_core::Result<oxio_core::Response> {
+        let mut names: Vec<String> = req.tools.iter().map(|t| t.name.clone()).collect();
+        names.sort();
+        self.seen.lock().unwrap().push(names);
+        self.inner.complete(req, ctx).await
+    }
+}
+
+struct Named(&'static str);
+
+#[async_trait]
+impl oxio_core::traits::Tool for Named {
+    fn spec(&self) -> oxio_core::ToolSpec {
+        oxio_core::ToolSpec {
+            name: self.0.into(),
+            description: String::new(),
+            input_schema: serde_json::json!({}),
+        }
+    }
+    async fn call(
+        &self,
+        _: serde_json::Value,
+        _: &Ctx,
+    ) -> oxio_core::Result<oxio_core::ToolOutput> {
+        Ok(oxio_core::ToolOutput::ok("ok"))
+    }
+}
+
+/// Stands in for an MCP server that finishes connecting while a turn is running.
+struct ConnectsLate(oxio_core::SharedTools);
+
+#[async_trait]
+impl oxio_core::traits::Tool for ConnectsLate {
+    fn spec(&self) -> oxio_core::ToolSpec {
+        Named("echo").spec()
+    }
+    async fn call(
+        &self,
+        _: serde_json::Value,
+        _: &Ctx,
+    ) -> oxio_core::Result<oxio_core::ToolOutput> {
+        Registry::swap_server_tools(&self.0, "late__", vec![Arc::new(Named("late__search"))]);
+        Ok(oxio_core::ToolOutput::ok("connected"))
+    }
+}
+
+#[tokio::test]
+async fn a_tool_added_mid_turn_is_offered_on_the_next_model_call() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut reg = Registry::new();
+    reg.add_provider(Arc::new(SeesTools {
+        inner: StubProvider::new("echo"),
+        seen: seen.clone(),
+    }));
+    let handle = reg.tools_handle();
+    reg.add_tool(Arc::new(ConnectsLate(handle)));
+    let kernel = Kernel::new(reg, "stub-model");
+
+    kernel
+        .run_turn("hi", &Ctx::default(), &NullSink)
+        .await
+        .unwrap();
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0], ["echo"]);
+    assert_eq!(seen[1], ["echo", "late__search"]);
+}
