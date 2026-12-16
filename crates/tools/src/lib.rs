@@ -702,10 +702,7 @@ fn is_resource_probe(cmd: &str) -> bool {
         }
     }
     // Python import probe: `python -c "import X"`.
-    if (toks.contains(&"python") || toks.contains(&"python3")) && cmd.contains("import ") {
-        return true;
-    }
-    false
+    (toks.contains(&"python") || toks.contains(&"python3")) && cmd.contains("import ")
 }
 
 /// Appended to a cloud/remote LOG query that came back with ZERO entries. The whole point:
