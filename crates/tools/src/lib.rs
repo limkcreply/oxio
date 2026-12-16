@@ -102,6 +102,31 @@ fn arg_str<'a>(input: &'a Value, key: &str, tool: &str) -> Result<&'a str> {
         .ok_or_else(|| OxioError::Tool(format!("{tool}: missing string arg '{key}'")))
 }
 
+/// `~` and `~/…` (or `~\…`) to the home dir; `~user/…` is left alone.
+pub fn expand_tilde(p: &str) -> String {
+    let rest = match p.strip_prefix('~') {
+        Some(r) if r.is_empty() || r.starts_with('/') || r.starts_with('\\') => r,
+        _ => return p.to_string(),
+    };
+    let Some(home) = dirs::home_dir() else {
+        return p.to_string();
+    };
+    let rest = rest.trim_start_matches(['/', '\\']);
+    if rest.is_empty() {
+        home.display().to_string()
+    } else {
+        home.join(rest).display().to_string()
+    }
+}
+
+fn arg_path(input: &Value, key: &str, tool: &str) -> Result<String> {
+    arg_str(input, key, tool).map(expand_tilde)
+}
+
+fn opt_path(input: &Value, key: &str, default: &str) -> String {
+    expand_tilde(input.get(key).and_then(|v| v.as_str()).unwrap_or(default))
+}
+
 fn arg_u64(input: &Value, key: &str) -> Option<u64> {
     input.get(key).and_then(|v| v.as_u64())
 }
@@ -312,7 +337,7 @@ first read lists the sheet names). A scanned image-only PDF has no text to extra
         }
     }
     async fn call(&self, input: Value, _ctx: &Ctx) -> Result<ToolOutput> {
-        let path = arg_str(&input, "path", "read_file")?;
+        let path = &arg_path(&input, "path", "read_file")?;
         let p = Path::new(path);
 
         // Documents (pdf/docx/xlsx) → extract their text locally so a text-only model can
@@ -423,7 +448,7 @@ files and dotfiles); set all=true to show everything. Directories are marked wit
         }
     }
     async fn call(&self, input: Value, _ctx: &Ctx) -> Result<ToolOutput> {
-        let path = arg_str(&input, "path", "list_dir")?;
+        let path = &arg_path(&input, "path", "list_dir")?;
         if let Err(e) = std::fs::metadata(path) {
             return Ok(ToolOutput::error(format!("list_dir: {e}")));
         }
@@ -496,7 +521,7 @@ Recently modified files are listed first."
     }
     async fn call(&self, input: Value, _ctx: &Ctx) -> Result<ToolOutput> {
         let pattern = arg_str(&input, "pattern", "glob")?;
-        let base = input.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+        let base = &opt_path(&input, "path", ".");
         let case_sensitive = input
             .get("case_sensitive")
             .and_then(|v| v.as_bool())
@@ -628,7 +653,8 @@ token-efficient than bulk-reading. Binary files are skipped; total output is cap
         }
 
         let mut set: BTreeSet<PathBuf> = BTreeSet::new();
-        for entry in paths.iter().filter_map(|v| v.as_str()) {
+        for entry in paths.iter().filter_map(|v| v.as_str()).map(expand_tilde) {
+            let entry = entry.as_str();
             if is_globby(entry) {
                 let matcher = match GlobBuilder::new(entry).build() {
                     Ok(g) => g.compile_matcher(),
@@ -894,7 +920,7 @@ binaries skipped). This is the tool to FIND where something is; then `read_file`
     }
     async fn call(&self, input: Value, _ctx: &Ctx) -> Result<ToolOutput> {
         let pattern = arg_str(&input, "pattern", "grep")?;
-        let path = input.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+        let path = &opt_path(&input, "path", ".");
         let case_sensitive = input
             .get("case_sensitive")
             .and_then(|v| v.as_bool())
@@ -1014,7 +1040,7 @@ file prefer `edit`; use this for a new file or a full rewrite."
         }
     }
     async fn call(&self, input: Value, _ctx: &Ctx) -> Result<ToolOutput> {
-        let path = arg_str(&input, "path", "write_file")?;
+        let path = &arg_path(&input, "path", "write_file")?;
         let content = arg_str(&input, "content", "write_file")?;
         let p = Path::new(path);
         if let Some(parent) = p.parent() {
@@ -1078,7 +1104,7 @@ fn parse_patch(patch: &str) -> std::result::Result<Vec<PatchOp>, String> {
             return Ok(ops);
         }
         if let Some(path) = line.strip_prefix("*** Add File: ") {
-            let path = path.trim().to_string();
+            let path = expand_tilde(path.trim());
             lines.next();
             let mut contents = String::new();
             while let Some(&l) = lines.peek() {
@@ -1094,16 +1120,16 @@ fn parse_patch(patch: &str) -> std::result::Result<Vec<PatchOp>, String> {
             }
             ops.push(PatchOp::Add { path, contents });
         } else if let Some(path) = line.strip_prefix("*** Delete File: ") {
-            let path = path.trim().to_string();
+            let path = expand_tilde(path.trim());
             lines.next();
             ops.push(PatchOp::Delete { path });
         } else if let Some(path) = line.strip_prefix("*** Update File: ") {
-            let path = path.trim().to_string();
+            let path = expand_tilde(path.trim());
             lines.next();
             let mut move_to = None;
             if let Some(&l) = lines.peek() {
                 if let Some(m) = l.strip_prefix("*** Move to: ") {
-                    move_to = Some(m.trim().to_string());
+                    move_to = Some(expand_tilde(m.trim()));
                     lines.next();
                 }
             }
@@ -1321,7 +1347,7 @@ pub type DiffLine = (char, String);
 pub fn diff_preview(tool: &str, input: &Value) -> Vec<DiffLine> {
     match tool {
         "write_file" => {
-            let path = input.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let path = &opt_path(input, "path", "");
             let content = input.get("content").and_then(|v| v.as_str()).unwrap_or("");
             let old = std::fs::read_to_string(path).unwrap_or_default();
             let verb = if old.is_empty() { "create" } else { "update" };
@@ -2101,14 +2127,14 @@ optional `branch`); `remove` needs `path`. Useful to work on an isolated checkou
             "list" => args.push("list".into()),
             "add" => {
                 args.push("add".into());
-                args.push(arg_str(&input, "path", "worktree")?.into());
+                args.push(arg_path(&input, "path", "worktree")?);
                 if let Some(b) = input.get("branch").and_then(|v| v.as_str()) {
                     args.push(b.into());
                 }
             }
             "remove" => {
                 args.push("remove".into());
-                args.push(arg_str(&input, "path", "worktree")?.into());
+                args.push(arg_path(&input, "path", "worktree")?);
             }
             other => {
                 return Ok(ToolOutput::error(format!(
@@ -2942,7 +2968,7 @@ commit/add/branch or any write, use bash."
                     cmd.arg("--staged");
                 }
                 if let Some(p) = input.get("path").and_then(|v| v.as_str()) {
-                    cmd.arg(p);
+                    cmd.arg(expand_tilde(p));
                 }
             }
             "log" => {
@@ -3668,6 +3694,38 @@ mod tests {
             .await
             .unwrap();
         assert!(miss.is_error);
+    #[test]
+    fn expand_tilde_resolves_home_and_leaves_the_rest() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(expand_tilde("~"), home.display().to_string());
+        assert_eq!(
+            expand_tilde("~/a/b.txt"),
+            home.join("a/b.txt").display().to_string()
+        );
+        assert_eq!(
+            expand_tilde("~\\a.txt"),
+            home.join("a.txt").display().to_string()
+        );
+        for keep in ["~bob/x", "/abs/~/x", "rel/x", "", "a~"] {
+            assert_eq!(expand_tilde(keep), keep);
+        }
+    }
+
+    #[tokio::test]
+    async fn read_file_accepts_a_tilde_path() {
+        let home = dirs::home_dir().unwrap();
+        let name = format!(".oxio-tilde-test-{}", std::process::id());
+        let p = home.join(&name);
+        std::fs::write(&p, "tilde ok\n").unwrap();
+        let out = ReadFile
+            .call(json!({ "path": format!("~/{name}") }), &Ctx::default())
+            .await
+            .unwrap();
+        std::fs::remove_file(&p).unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("tilde ok"));
+    }
+
         let _ = std::fs::remove_file(&p);
     }
 
