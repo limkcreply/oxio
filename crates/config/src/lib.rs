@@ -350,6 +350,23 @@ pub fn config_path() -> PathBuf {
     }
 }
 
+/// User-level dirs scanned for OXIO.md/AGENTS.md, `skills/` and `agents/`, least
+/// specific first: the platform config dir, then `~/.oxio`.
+pub fn user_dirs() -> Vec<PathBuf> {
+    let mut dirs_out: Vec<PathBuf> = config_path()
+        .parent()
+        .map(PathBuf::from)
+        .into_iter()
+        .collect();
+    if let Some(home) = dirs::home_dir() {
+        let d = home.join(".oxio");
+        if !dirs_out.contains(&d) {
+            dirs_out.push(d);
+        }
+    }
+    dirs_out
+}
+
 /// Load the config from the default path (empty config if the file is absent),
 /// migrating it in place if it was written by an older schema. This is the caring
 /// upgrade path: a returning user's config is read, brought current if needed, and

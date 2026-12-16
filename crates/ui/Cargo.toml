@@ -9,6 +9,7 @@ license.workspace = true
 oxio-core = { path = "../oxio-core" }
 providers = { path = "../providers" }
 config = { path = "../config" }
+dirs.workspace = true
 auth = { path = "../auth" }  # local path dep (auth seam)
 tools = { path = "../tools" }  # local path dep (built-in tools)
 safety = { path = "../safety" }  # local path dep (permission gate + loop guard)

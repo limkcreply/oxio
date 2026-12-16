@@ -235,7 +235,7 @@ impl Transformer for SystemPrompt {
 /// Session-varying environment the model needs at start: date, timezone/region,
 /// working directory, OS/arch, and git branch. Without this the model has no idea
 /// what "today" is and must shell out to `date`. Computed once at session start.
-fn env_context() -> String {
+fn env_context(loaded: &Loaded) -> String {
     let now = std::process::Command::new("date")
         .arg("+%A, %d %B %Y %H:%M %z (%Z)")
         .output()
@@ -274,24 +274,80 @@ fn env_context() -> String {
     if let Some(b) = branch {
         s.push_str(&format!("Git branch: {b}\n"));
     }
-    // Factual memory pointer (all models): where durable memory lives + that it persists and
-    // is auto-loaded, so the model knows it HAS memory and where to update it. Not coaching.
+    if let Some(home) = dirs::home_dir() {
+        let user = std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_default();
+        s.push_str(&format!(
+            "Home directory: {} (user {user}); `~` in tool paths resolves here\n",
+            home.display()
+        ));
+    }
+    let user_dirs: Vec<String> = config::user_dirs()
+        .iter()
+        .map(|d| d.display().to_string())
+        .collect();
     s.push_str(&format!(
-        "Durable memory: {} (project) - persists across sessions, auto-loaded above; save/update via the memory tool.\n",
-        memory::memory_path().display()
+        "oxio dirs: {} (user), {} (project); each may hold OXIO.md or AGENTS.md, skills/<name>/SKILL.md, agents/<name>.md\n",
+        user_dirs.join(", "),
+        absolute(PathBuf::from(".oxio")).display()
+    ));
+    let sources: Vec<String> = loaded
+        .instructions
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    s.push_str(&format!(
+        "Loaded at startup: instructions [{}]; {} skill(s) (skill tool); {} agent(s) (agent_<name> tools)\n",
+        sources.join(", "),
+        loaded.skills,
+        loaded.agents
+    ));
+    s.push_str(&format!(
+        "Durable memory: {} (project), {} (global) - persists across sessions, auto-loaded above; save/update via the memory tool.\n",
+        absolute(memory::memory_path()).display(),
+        absolute(memory::global_memory_path()).display()
     ));
     s.push_str("</environment>");
     s
 }
 
+/// What startup put in the prompt, so the model is told rather than left to search.
+#[derive(Default)]
+struct Loaded {
+    instructions: Vec<PathBuf>,
+    skills: usize,
+    agents: usize,
+}
+
+fn absolute(p: PathBuf) -> PathBuf {
+    if p.is_absolute() {
+        return p;
+    }
+    std::env::current_dir().map(|c| c.join(&p)).unwrap_or(p)
+}
+
+fn project_oxio_dirs() -> Vec<PathBuf> {
+    let Ok(cwd) = std::env::current_dir() else {
+        return Vec::new();
+    };
+    let mut v = vec![cwd.join(".oxio")];
+    if let Some(root) = cwd.ancestors().find(|d| d.join(".git").exists()) {
+        v.push(root.join(".oxio"));
+    }
+    v
+}
+
 /// Discover project instruction files and concatenate them least-specific first.
-/// Sources: a user-global `<config-dir>/AGENTS.md`, then `AGENTS.md` / `OXIO.md`
+/// Sources: user-level `AGENTS.md` / `OXIO.md` ([`config::user_dirs`]), then the same
 /// from the git root down to the cwd (nearest = most specific = last, so it wins).
 /// Bounded to the git root so we never read unrelated parent files. `AGENTS.md` is the
 /// cross-tool convention; `OXIO.md` is oxio's own.
-fn load_project_instructions() -> Option<String> {
+fn load_project_instructions() -> (Option<String>, Vec<PathBuf>) {
     use std::path::Path;
-    let cwd = std::env::current_dir().ok()?;
+    let Ok(cwd) = std::env::current_dir() else {
+        return (None, Vec::new());
+    };
     // Directory chain: git root … cwd (root-most first). If no git root, just cwd.
     let git_root = cwd.ancestors().find(|d| d.join(".git").exists());
     let mut chain: Vec<PathBuf> = match git_root {
@@ -308,11 +364,10 @@ fn load_project_instructions() -> Option<String> {
         None => vec![cwd.clone()],
     };
     // User-global instructions are least specific → first.
-    if let Some(dir) = config::config_path().parent() {
-        chain.insert(0, dir.to_path_buf());
-    }
+    chain.splice(0..0, config::user_dirs());
 
     let mut out = String::new();
+    let mut sources = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for dir in &chain {
         for name in ["AGENTS.md", "OXIO.md"] {
@@ -327,11 +382,12 @@ fn load_project_instructions() -> Option<String> {
                         out.push_str("\n\n");
                     }
                     out.push_str(&format!("# Project instructions: {}\n{t}", p.display()));
+                    sources.push(p);
                 }
             }
         }
     }
-    (!out.is_empty()).then_some(out)
+    ((!out.is_empty()).then_some(out), sources)
 }
 
 /// Split a `SKILL.md` into its YAML-ish frontmatter map and its markdown body.
@@ -359,22 +415,108 @@ fn parse_frontmatter(text: &str) -> (std::collections::BTreeMap<String, String>,
 }
 
 /// Discover on-disk skills following the SKILL.md convention (oxio flavour): a
-/// `skills/<name>/SKILL.md` under the user config dir, and `.oxio/skills/<name>/SKILL.md`
+/// `skills/<name>/SKILL.md` under each user dir, and `.oxio/skills/<name>/SKILL.md`
 /// in the project (cwd + git root). Each skill's frontmatter gives `name`/`description`
 /// (shown always); the body is the instructions (loaded on demand via the `skill` tool).
 /// Bundled files in the skill dir are noted so the model can read them progressively.
 fn discover_file_skills() -> std::collections::BTreeMap<String, config::SkillCfg> {
-    let mut bases: Vec<PathBuf> = Vec::new();
-    if let Some(cfgdir) = config::config_path().parent() {
-        bases.push(cfgdir.join("skills"));
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        bases.push(cwd.join(".oxio/skills"));
-        if let Some(root) = cwd.ancestors().find(|d| d.join(".git").exists()) {
-            bases.push(root.join(".oxio/skills"));
+    discover_skills_in(&search_dirs("skills"))
+}
+
+/// `<dir>/<sub>` for every user dir then every project `.oxio` dir: the places
+/// skills and agents are looked for, in precedence order (first wins).
+pub fn search_dirs(sub: &str) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = Vec::new();
+    for d in config::user_dirs().into_iter().chain(project_oxio_dirs()) {
+        let p = d.join(sub);
+        if !v.contains(&p) {
+            v.push(p);
         }
     }
-    discover_skills_in(&bases)
+    v
+}
+
+/// Agents from `agents/<name>.md`: frontmatter `name`, `description`, `tools`,
+/// `permission`, `provider`, `skills`; the body is the agent's prompt.
+fn discover_agents_in(bases: &[PathBuf]) -> std::collections::BTreeMap<String, config::AgentCfg> {
+    let mut agents = std::collections::BTreeMap::new();
+    for base in bases {
+        let Ok(entries) = std::fs::read_dir(base) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "md"))
+            .collect();
+        files.sort();
+        for path in files {
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let (fm, body) = parse_frontmatter(&text);
+            let name = fm.get("name").cloned().unwrap_or_else(|| {
+                path.file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string()
+            });
+            let list = |k: &str| fm.get(k).map(|v| split_list(v)).filter(|l| !l.is_empty());
+            agents.entry(name).or_insert(config::AgentCfg {
+                description: fm.get("description").cloned(),
+                provider: fm.get("provider").cloned(),
+                tools: list("tools").map(|t| map_tool_names(&t)),
+                permission: fm.get("permission").cloned(),
+                prompt: (!body.trim().is_empty()).then_some(body),
+                skills: list("skills"),
+            });
+        }
+    }
+    agents
+}
+
+fn split_list(v: &str) -> Vec<String> {
+    v.trim_start_matches('[')
+        .trim_end_matches(']')
+        .split(',')
+        .map(|x| x.trim().trim_matches('"').trim_matches('\'').to_string())
+        .filter(|x| !x.is_empty())
+        .collect()
+}
+
+/// Agent files written for other CLIs name tools `Read`, `Edit`, `Bash`…; translate
+/// those to oxio's tools so the agent is not left with none. Unknown names pass through.
+fn map_tool_names(names: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for n in names {
+        let mapped: &[&str] = match n.as_str() {
+            "Read" => &["read_file", "read_many_files"],
+            "Glob" => &["glob", "list_dir"],
+            "Grep" => &["grep"],
+            "Write" => &["write_file"],
+            "Edit" | "MultiEdit" => &["apply_patch"],
+            "Bash" => &["bash"],
+            "WebFetch" => &["web_fetch"],
+            "WebSearch" => &["web_search"],
+            "NotebookEdit" => &[],
+            other => {
+                out.push(other.to_string());
+                continue;
+            }
+        };
+        out.extend(mapped.iter().map(|s| s.to_string()));
+    }
+    out.dedup();
+    out
+}
+
+/// File agents (`agents/<name>.md`) merged with config `[agents.<name>]`; config wins.
+pub fn resolve_agents(cfg: &Config) -> std::collections::BTreeMap<String, config::AgentCfg> {
+    let mut agents = discover_agents_in(&search_dirs("agents"));
+    for (name, a) in &cfg.agents {
+        agents.insert(name.clone(), a.clone());
+    }
+    agents
 }
 
 /// SKILL.md discovery over an explicit list of base dirs (testable core of
@@ -894,15 +1036,24 @@ pub async fn build_kernel(
         .unwrap_or_else(|| DEFAULT_SYSTEM_PROMPT.to_string());
     // Project instruction files (AGENTS.md / OXIO.md hierarchy) appended so the
     // agent knows this project's conventions.
-    if let Some(proj) = load_project_instructions() {
+    let (proj, instruction_files) = load_project_instructions();
+    if let Some(proj) = proj {
         system_prompt.push_str("\n\n");
         system_prompt.push_str(&proj);
     }
+    let session_skills = resolve_skills(cfg);
+    let mut agent_roster: std::collections::BTreeMap<String, config::AgentCfg> =
+        default_agents().into_iter().collect();
+    agent_roster.extend(resolve_agents(cfg));
     // Session-varying environment (date, timezone/region, cwd, os, git) - the model
     // is otherwise blind to "today". Appended AFTER the static prompt so the stable
     // prefix stays cache-friendly.
     system_prompt.push_str("\n\n");
-    system_prompt.push_str(&env_context());
+    system_prompt.push_str(&env_context(&Loaded {
+        instructions: instruction_files,
+        skills: session_skills.len(),
+        agents: agent_roster.len(),
+    }));
     let profile_tools: Vec<String> = profile.map(|p| p.tools.clone()).unwrap_or_default();
 
     // Built-in tools, each fronted by the permission gate. `Guarded::wrap` is a
@@ -1191,16 +1342,8 @@ context in `task`."
     // Named, individually-configured sub-agents from `[agents.<name>]` - each a
     // delegating tool `agent_<name>` with its own model / tools / permission /
     // prompt.
-    // Resolve the session's skills once - shared by agent skill-binding (below) and the
-    // `skill` tool (further down).
-    let session_skills = resolve_skills(cfg);
-    // Roster = stock agents (explore/research/review) first, then user `[agents.<name>]`,
-    // so a user entry of the same name overrides the stock one.
-    let mut agent_roster: std::collections::BTreeMap<String, config::AgentCfg> =
-        default_agents().into_iter().collect();
-    for (k, v) in &cfg.agents {
-        agent_roster.insert(k.clone(), v.clone());
-    }
+    // Roster (built above) = stock agents, then agent files, then `[agents.<name>]`;
+    // later entries of the same name override earlier ones.
     for (aname, acfg) in &agent_roster {
         let (aprov, amodel): (Arc<dyn Provider>, String) = match acfg.provider.as_deref() {
             Some(pn) if pn != pname => match cfg.providers.get(pn) {
@@ -3497,7 +3640,7 @@ fn handle_slash(cmd: &str, cfg: &Config) -> bool {
 
 #[cfg(test)]
 mod skill_tests {
-    use super::{discover_skills_in, parse_frontmatter};
+    use super::{discover_agents_in, discover_skills_in, parse_frontmatter};
 
     #[test]
     fn agent_skill_binding_appends_known_skips_unknown() {
@@ -3562,5 +3705,47 @@ mod skill_tests {
             "bundled file noted"
         );
         std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn discovers_agent_md_and_maps_foreign_tool_names() {
+        let tmp = std::env::temp_dir().join(format!("oxio-agenttest-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("builder.md"),
+            "---\nname: builder\ndescription: \"writes code\"\ntools: Read, Edit, Bash, NotebookEdit, git\nskills: [software, devops]\n---\nBuild things.",
+        )
+        .unwrap();
+        std::fs::write(tmp.join("bare.md"), "Just a prompt.").unwrap();
+        std::fs::write(tmp.join("notes.txt"), "ignored").unwrap();
+
+        let found = discover_agents_in(std::slice::from_ref(&tmp));
+        std::fs::remove_dir_all(&tmp).ok();
+
+        assert_eq!(found.len(), 2);
+        let b = &found["builder"];
+        assert_eq!(b.description.as_deref(), Some("writes code"));
+        assert_eq!(
+            b.tools.as_deref().unwrap(),
+            ["read_file", "read_many_files", "apply_patch", "bash", "git"]
+        );
+        assert_eq!(b.skills.as_deref().unwrap(), ["software", "devops"]);
+        assert_eq!(b.prompt.as_deref(), Some("Build things."));
+        let bare = &found["bare"];
+        assert!(bare.tools.is_none());
+        assert_eq!(bare.prompt.as_deref(), Some("Just a prompt."));
+    }
+
+    #[test]
+    fn first_agent_dir_wins_on_a_name_clash() {
+        let base = std::env::temp_dir().join(format!("oxio-agentprec-{}", std::process::id()));
+        let (a, b) = (base.join("a"), base.join("b"));
+        for (d, body) in [(&a, "from a"), (&b, "from b")] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("x.md"), body).unwrap();
+        }
+        let found = discover_agents_in(&[a, b]);
+        std::fs::remove_dir_all(&base).ok();
+        assert_eq!(found["x"].prompt.as_deref(), Some("from a"));
     }
 }
