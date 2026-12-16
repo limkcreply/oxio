@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 oxio-core = { path = "../oxio-core" }
+dirs.workspace = true  # home dir for `~` expansion in tool paths
 memory = { path = "../memory" }  # local path dep: single source of the memory paths (project + global) for the memory tool
 session = { path = "../session" }  # transcript search backend for the recall tool
 async-trait.workspace = true
