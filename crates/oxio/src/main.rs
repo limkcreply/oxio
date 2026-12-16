@@ -611,9 +611,7 @@ async fn doctor(cfg: &Config) -> anyhow::Result<()> {
                 pc.wire_api,
                 pc.base_url.clone().unwrap_or_default()
             );
-            // build_kernel runs each configured MCP server's FULL connect lifecycle:
-            // open the gate (initialize handshake) → discover tools → capture the
-            // server's instructions. Results land in `ctl.mcp_status`.
+            // MCP servers connect in the background; doctor waits for them below.
             let (kernel, _session, _compactor, _snapshots, ctl) =
                 ui::build_kernel(cfg, Arc::new(ui::StdinApprover), None, None).await?;
             let ctx = Ctx::default().with_deadline(Duration::from_secs(20));
@@ -628,12 +626,18 @@ async fn doctor(cfg: &Config) -> anyhow::Result<()> {
                 println!("mcp: (none configured)");
             } else {
                 println!("mcp servers:");
-                for (name, status) in &ctl.mcp_status {
-                    match status {
-                        Ok(n) => {
-                            println!("  {name} ● connected - handshake OK, {n} tool(s) discovered")
-                        }
-                        Err(e) => println!("  {name} ✗ {e}"),
+                ctl.mcp_state.wait_settled(Duration::from_secs(30)).await;
+                for (name, state) in ctl.mcp_state.snapshot() {
+                    match state {
+                        ui::ServerState::Ready { tools } => println!(
+                            "  {name} ● connected - handshake OK, {} tool(s) discovered",
+                            tools.len()
+                        ),
+                        ui::ServerState::Failed { error } => println!("  {name} ✗ {error}"),
+                        ui::ServerState::Connecting { since } => println!(
+                            "  {name} … still connecting after {}s",
+                            since.elapsed().as_secs()
+                        ),
                     }
                 }
             }
