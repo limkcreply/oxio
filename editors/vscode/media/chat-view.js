@@ -479,12 +479,17 @@ function onApproval(m) {
     }
   });
   choices.appendChild(instead);
-  choices.appendChild(el("div", "approval-hint", "1 or 2 to choose · ↑↓ and Enter · Esc denies"));
+  choices.appendChild(el("div", "approval-hint", "1 or 2 to choose · ↑↓ and Enter · Esc denies · typing below queues a message"));
   card.appendChild(choices);
   add(card);
   pendingApproval = { id: m.id, options, sel: 0, decide, card };
   highlight();
-  if (!replaying) card.focus();
+  // Taking focus mid-sentence would turn the user's next Enter or "1" into an Allow.
+  if (!replaying && !isTyping()) card.focus();
+}
+
+function isTyping() {
+  return /^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName || "");
 }
 
 function highlight() {
@@ -704,9 +709,7 @@ input.addEventListener("keydown", (e) => {
 
 // Keys for a pending approval, unless the user is typing in a text field.
 document.addEventListener("keydown", (e) => {
-  if (!pendingApproval) return;
-  const typing = /^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName || "");
-  if (typing) return;
+  if (!pendingApproval || isTyping()) return;
   const p = pendingApproval;
   if (e.key === "1" || e.key === "2") {
     e.preventDefault();
