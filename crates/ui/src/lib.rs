@@ -27,6 +27,7 @@ mod headless;
 pub use headless::run_stream_json;
 
 mod mcp_state;
+mod oxio_help;
 pub use mcp_state::{McpState, ServerState};
 
 /// Interactive entry point: the ratatui TUI when built with `tui` (the default),
@@ -300,17 +301,8 @@ fn env_context(loaded: &Loaded) -> String {
         user_dirs.join(", "),
         absolute(PathBuf::from(".oxio")).display()
     ));
-    let sources: Vec<String> = loaded
-        .instructions
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect();
-    s.push_str(&format!(
-        "Loaded at startup: instructions [{}]; {} skill(s) (skill tool); {} agent(s) (agent_<name> tools)\n",
-        sources.join(", "),
-        loaded.skills,
-        loaded.agents
-    ));
+    s.push_str(&loaded.line());
+    s.push_str("\noxio handbook and this process's status: oxio_help tool\n");
     s.push_str(&format!(
         "Durable memory: {} (project), {} (global) - persists across sessions, auto-loaded above; save/update via the memory tool.\n",
         absolute(memory::memory_path()).display(),
@@ -326,6 +318,22 @@ struct Loaded {
     instructions: Vec<PathBuf>,
     skills: usize,
     agents: usize,
+}
+
+impl Loaded {
+    fn line(&self) -> String {
+        let sources: Vec<String> = self
+            .instructions
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        format!(
+            "Loaded at startup: instructions [{}]; {} skill(s) (skill tool); {} agent(s) (agent_<name> tools)",
+            sources.join(", "),
+            self.skills,
+            self.agents
+        )
+    }
 }
 
 fn absolute(p: PathBuf) -> PathBuf {
@@ -1146,11 +1154,12 @@ pub async fn build_kernel(
     // is otherwise blind to "today". Appended AFTER the static prompt so the stable
     // prefix stays cache-friendly.
     system_prompt.push_str("\n\n");
-    system_prompt.push_str(&env_context(&Loaded {
+    let loaded = Loaded {
         instructions: instruction_files,
         skills: session_skills.len(),
         agents: agent_roster.len(),
-    }));
+    };
+    system_prompt.push_str(&env_context(&loaded));
     let profile_tools: Vec<String> = profile.map(|p| p.tools.clone()).unwrap_or_default();
 
     // Built-in tools, each fronted by the permission gate. `Guarded::wrap` is a
@@ -1281,6 +1290,11 @@ pub async fn build_kernel(
         reg.set_unknown_tool_hint(Arc::new(move |name| st.explain(name)));
     }
     reg.add_tool(Arc::new(mcp_state::McpStatusTool(mcp_state.clone())));
+    reg.add_tool(Arc::new(oxio_help::OxioHelp {
+        started: std::time::SystemTime::now(),
+        loaded: loaded.line(),
+        mcp: mcp_state.clone(),
+    }));
     // Expand ⟦img:PATH⟧ markers (dropped/pasted images) into inline Content::Image.
     reg.add_transformer(Hook::PreTurn, Arc::new(ImageExpander));
     // Cheap deterministic loop guard: reset per turn (PreTurn), check each model
