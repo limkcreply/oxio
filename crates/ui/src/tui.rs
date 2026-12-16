@@ -1124,6 +1124,8 @@ struct App {
     // pending write-approval: the reply channel + a human summary of the request
     pending: Option<oneshot::Sender<Decision>>,
     pending_summary: String,
+    // Tab during an approval hands keys to the composer (type-ahead) until Tab/Esc.
+    approval_typing: bool,
     // pending ask_user_question: the reply channel that answers it (Esc = no answer). With
     // options, `pending_ask_sel` is Some and they render as a list over the composer; Tab or
     // any typed character drops the highlight and hands the composer back for free text.
@@ -1357,6 +1359,7 @@ pub async fn run_tui(
         out_chars: 0,
         tick: 0,
         pending: None,
+        approval_typing: false,
         pending_ask: None,
         pending_ask_options: Vec::new(),
         pending_ask_sel: None,
@@ -1914,11 +1917,19 @@ async fn event_loop(
                     }
                 } else if let Some(Ok(Event::Key(k))) = maybe_key {
                     if k.kind == KeyEventKind::Release { continue; }
-                    // A pending write-approval: ONLY y / s / a / n / Esc decide. Stray keys
-                    // are IGNORED - never an accidental reject (VS Code turns two-finger
-                    // scroll into arrow keys). Scrolling itself is native (scrollback).
-                    if app.pending.is_some() {
+                    // A pending write-approval: ONLY y / n / Esc decide, Tab hands the keys to
+                    // the composer. Stray keys are IGNORED - never an accidental reject (VS Code
+                    // turns two-finger scroll into arrow keys). Scrolling itself is native.
+                    if app.pending.is_some()
+                        && app.approval_typing
+                        && matches!(k.code, KeyCode::Tab | KeyCode::Esc)
+                    {
+                        app.approval_typing = false;
+                        continue;
+                    }
+                    if app.pending.is_some() && !app.approval_typing {
                         match k.code {
+                            KeyCode::Tab => app.approval_typing = true,
                             // Every write asks each time - a single yes allows this call only.
                             KeyCode::Char('y') | KeyCode::Char('Y') => {
                                 if let Some(r) = app.pending.take() { let _ = r.send(Decision::Once); }
@@ -2801,6 +2812,7 @@ async fn event_loop(
                 }
                 app.pending = Some(resp);
                 app.pending_summary = req.summary;
+                app.approval_typing = false;
             }
             // ask_user_question: the tool routes its question here (never a blocking stdin
             // read). The question goes to scrollback; options take over the composer as a
@@ -3013,7 +3025,11 @@ fn draw(f: &mut ratatui::Frame, app: &App) {
         // Truncate the summary to the viewport width so the options are NEVER clipped off
         // the right edge (a long command must not hide the y/s/a/n choices). Compact opts.
         let prefix = "⚠ allow ";
-        let opts = "  [y/n]";
+        let opts = if app.approval_typing {
+            "  [typing · Tab: back to y/n]"
+        } else {
+            "  [y/n · Tab: type]"
+        };
         let width = area.width as usize;
         let budget = width.saturating_sub(prefix.chars().count() + 1 + opts.chars().count());
         let full = app.pending_summary.chars().count();
