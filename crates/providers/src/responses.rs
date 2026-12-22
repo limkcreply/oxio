@@ -348,6 +348,7 @@ fn function_call_from_item(item: &Value) -> Option<ToolCall> {
         id,
         name,
         arguments,
+        extra: None,
     })
 }
 
@@ -489,6 +490,7 @@ mod tests {
                 id: "call_1".into(),
                 name: "read_file".into(),
                 arguments: json!({"path":"a.rs"}),
+                extra: None,
             }],
             tool_call_id: None,
         };

@@ -483,6 +483,7 @@ mod tests {
             id: "1".into(),
             name: name.into(),
             arguments: args,
+            extra: None,
         }];
         TurnState {
             input: String::new(),

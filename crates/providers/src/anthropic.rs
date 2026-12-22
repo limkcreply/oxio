@@ -278,6 +278,7 @@ impl Provider for AnthropicAdapter {
                     id,
                     name,
                     arguments: crate::toolcalls::parse_tool_args(&args),
+                    extra: None,
                 })
                 .collect();
             let mut content = Vec::new();
@@ -449,6 +450,7 @@ fn parse_response(v: &Value) -> Result<Response> {
                         .unwrap_or_default()
                         .to_string(),
                     arguments: b.get("input").cloned().unwrap_or_else(|| json!({})),
+                    extra: None,
                 });
             }
             _ => {}
@@ -540,6 +542,7 @@ mod tests {
                 id: "tu_1".into(),
                 name: "read_file".into(),
                 arguments: json!({"path":"a.rs"}),
+                extra: None,
             }],
             tool_call_id: None,
         };

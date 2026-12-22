@@ -62,6 +62,11 @@ pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments: Value,
+    /// Fields the provider put on the call that oxio does not read (Gemini's thought
+    /// signature, for one). Sent back exactly as received; providers reject a reply
+    /// that drops them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<serde_json::Map<String, Value>>,
 }
 
 /// One conversation message.

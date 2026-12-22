@@ -500,6 +500,7 @@ mod tests {
             id: "1".into(),
             name: "grep".into(),
             arguments: serde_json::json!({"pattern": "x".repeat(400)}),
+            extra: None,
         }];
         assert!(estimate_tokens(&[m]) > 90, "tool-call args counted");
     }

@@ -202,7 +202,7 @@ impl Provider for ChatCompletionsAdapter {
             let mut text = String::new();
             let mut think = String::new();
             let mut splitter = ThinkingSplitter::new();
-            let mut calls: Vec<(String, String, String)> = Vec::new(); // (id, name, args)
+            let mut calls: Vec<(String, String, String, Option<Extra>)> = Vec::new(); // (id, name, args, extra)
             let mut usage = Usage::default();
             let mut stop = StopReason::EndTurn;
 
@@ -258,8 +258,9 @@ impl Provider for ChatCompletionsAdapter {
                         for tc in tcs {
                             let idx = tc.get("index").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
                             while calls.len() <= idx {
-                                calls.push((String::new(), String::new(), String::new()));
+                                calls.push((String::new(), String::new(), String::new(), None));
                             }
+                            merge_extra(&mut calls[idx].3, tc);
                             if let Some(id) = tc.get("id").and_then(|x| x.as_str()) {
                                 if !id.is_empty() {
                                     calls[idx].0 = id.to_string();
@@ -294,11 +295,12 @@ impl Provider for ChatCompletionsAdapter {
 
             let mut tool_calls: Vec<ToolCall> = calls
                 .into_iter()
-                .filter(|(id, name, _)| !id.is_empty() || !name.is_empty())
-                .map(|(id, name, args)| ToolCall {
+                .filter(|(id, name, _, _)| !id.is_empty() || !name.is_empty())
+                .map(|(id, name, args, extra)| ToolCall {
                     id,
                     name,
                     arguments: crate::toolcalls::parse_tool_args(&args),
+                    extra,
                 })
                 .collect();
             // Fallback: some local servers emit tool calls as TEXT, not native
@@ -410,14 +412,20 @@ fn msg_to_oai(m: &Message) -> Value {
             .tool_calls
             .iter()
             .map(|tc| {
-                json!({
+                let mut call = json!({
                     "id": tc.id,
                     "type": "function",
                     "function": {
                         "name": tc.name,
                         "arguments": serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".into()),
                     }
-                })
+                });
+                if let (Some(extra), Some(obj)) = (&tc.extra, call.as_object_mut()) {
+                    for (k, v) in extra {
+                        obj.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                }
+                call
             })
             .collect::<Vec<_>>()
             .into();
@@ -456,6 +464,22 @@ fn usage_from(u: &Value) -> Usage {
     }
 }
 
+type Extra = serde_json::Map<String, Value>;
+
+/// Keeps every field of a wire tool call that oxio does not read, so it goes back unchanged.
+fn merge_extra(extra: &mut Option<Extra>, tc: &Value) {
+    let Some(obj) = tc.as_object() else {
+        return;
+    };
+    for (k, v) in obj {
+        if !matches!(k.as_str(), "id" | "type" | "function" | "index") {
+            extra
+                .get_or_insert_with(Extra::new)
+                .insert(k.clone(), v.clone());
+        }
+    }
+}
+
 fn parse_response(v: &Value) -> Result<Response> {
     let choice = v
         .get("choices")
@@ -489,10 +513,13 @@ fn parse_response(v: &Value) -> Result<Response> {
                     let f = tc.get("function")?;
                     let name = f.get("name")?.as_str()?.to_string();
                     let args = f.get("arguments").and_then(|x| x.as_str()).unwrap_or("{}");
+                    let mut extra = None;
+                    merge_extra(&mut extra, tc);
                     Some(ToolCall {
                         id,
                         name,
                         arguments: serde_json::from_str(args).unwrap_or_else(|_| json!({})),
+                        extra,
                     })
                 })
                 .collect()
@@ -741,6 +768,7 @@ mod tests {
                 id: "c1".into(),
                 name: "echo".into(),
                 arguments: json!({"value":"x"}),
+                extra: None,
             }],
             tool_call_id: None,
         };
@@ -763,6 +791,52 @@ mod tests {
         assert_eq!(r.message.as_text(), "pong");
         assert_eq!(r.stop_reason, StopReason::EndTurn);
         assert_eq!(r.usage.output_tokens, 1);
+    }
+
+    #[test]
+    fn provider_fields_on_a_tool_call_go_back_unchanged() {
+        let sig = json!({ "google": { "thought_signature": "c2lnLWJ5dGVz" } });
+        let v = json!({
+            "choices": [ {
+                "message": { "content": null, "tool_calls": [ {
+                    "id": "c1", "type": "function",
+                    "function": { "name": "web_search", "arguments": "{\"q\":\"x\"}" },
+                    "extra_content": sig
+                } ] },
+                "finish_reason": "tool_calls"
+            } ]
+        });
+        let r = parse_response(&v).unwrap();
+        let wire = msg_to_oai(&r.message);
+        assert_eq!(wire["tool_calls"][0]["extra_content"], sig);
+        assert_eq!(wire["tool_calls"][0]["function"]["name"], "web_search");
+
+        let plain = parse_response(&json!({ "choices": [ { "message": { "tool_calls": [
+            { "id": "c2", "type": "function", "function": { "name": "echo", "arguments": "{}" } }
+        ] }, "finish_reason": "tool_calls" } ] }))
+        .unwrap();
+        assert_eq!(plain.message.tool_calls[0].extra, None);
+        assert!(msg_to_oai(&plain.message)["tool_calls"][0]
+            .get("extra_content")
+            .is_none());
+    }
+
+    #[test]
+    fn streamed_provider_fields_are_collected_across_chunks() {
+        let mut extra = None;
+        merge_extra(
+            &mut extra,
+            &json!({ "index": 0, "id": "c1", "function": { "name": "f" } }),
+        );
+        assert_eq!(extra, None);
+        merge_extra(
+            &mut extra,
+            &json!({ "index": 0, "extra_content": { "google": { "thought_signature": "abc" } } }),
+        );
+        assert_eq!(
+            extra.unwrap()["extra_content"]["google"]["thought_signature"],
+            "abc"
+        );
     }
 
     #[test]

@@ -56,6 +56,7 @@ impl Provider for StubProvider {
                     id: "call_1".into(),
                     name: self.tool_name.clone(),
                     arguments: json!({ "value": "ping" }),
+                    extra: None,
                 }],
                 tool_call_id: None,
             };
