@@ -678,7 +678,7 @@ async fn build_connect_pick(current: &str, current_model: &str) -> Option<Pendin
             continue;
         };
         seen.insert(url.trim_end_matches('/').to_string());
-        let mut models = providers::list_models(&url).await;
+        let mut models = crate::served_models(&url).await;
         // Always keep a set pin available (may be a router alias absent from /v1/models).
         if let Some(m) = pc.model.clone() {
             if !m.is_empty() && !models.contains(&m) {
@@ -736,7 +736,7 @@ async fn build_endpoint_pick(name: &str) -> Option<PendingPick> {
     let cfg = config::load().ok()?;
     let pc = cfg.providers.get(name)?;
     let url = pc.base_url.clone()?;
-    let models = providers::list_models(&url).await;
+    let models = crate::served_models(&url).await;
     if models.is_empty() {
         return None;
     }
@@ -840,13 +840,7 @@ fn connect_cmd(rest: &str, current: &str) -> (Vec<String>, ConnectAction) {
                             },
                         );
                         match config::save(&cfg) {
-                            Ok(()) => (
-                                vec![format!(
-                                    "added cloud '{k}' ({label}) · set OXIO_{}_API_KEY, then /model {k} to use",
-                                    k.to_uppercase()
-                                )],
-                                ConnectAction::None,
-                            ),
+                            Ok(()) => (cloud_next_steps(k, label), ConnectAction::None),
                             Err(e) => (vec![format!("connect: save failed: {e}")], ConnectAction::None),
                         }
                     }
@@ -1982,7 +1976,7 @@ async fn event_loop(
                                         app.provider = name.clone();
                                         app.model = model.clone();
                                         resync_ctx_window(app, compactor).await;
-                                        let reachable = !providers::list_models(&base_url).await.is_empty();
+                                        let reachable = !crate::served_models(&base_url).await.is_empty();
                                         if reachable {
                                             app.begin(Part::Note);
                                             app.push(format!("connected → {name} · {model}"), App::dim());
@@ -2245,7 +2239,7 @@ async fn event_loop(
                                             }
                                             ConnectAction::ListModels(url) => {
                                                 app.push(format!("probing {url} …"), App::dim());
-                                                let models = providers::list_models(&url).await;
+                                                let models = crate::served_models(&url).await;
                                                 if models.is_empty() {
                                                     app.push(
                                                         "  (no models advertised, or endpoint unreachable)".to_string(),
@@ -2269,7 +2263,7 @@ async fn event_loop(
                                                     if cfg2.providers.values().any(|pc| pc.base_url.as_deref() == Some(*base)) {
                                                         continue;
                                                     }
-                                                    let models = providers::list_models(base).await;
+                                                    let models = crate::served_models(base).await;
                                                     if let Some(m) = models.first() {
                                                         any_new = true;
                                                         let sugg = label.to_lowercase().replace([' ', '.'], "-");
@@ -2284,7 +2278,7 @@ async fn event_loop(
                                                 app.push("refreshing configured endpoints…".to_string(), App::dim());
                                                 for (name, pc) in &cfg2.providers {
                                                     let Some(url) = pc.base_url.clone() else { continue };
-                                                    let served = providers::list_models(&url).await;
+                                                    let served = crate::served_models(&url).await;
                                                     let pinned = pc.model.clone().unwrap_or_default();
                                                     if served.is_empty() {
                                                         app.push(format!("  {name} ○ unreachable - transient? if truly gone: /model remove {name}"), App::dim());
@@ -2300,13 +2294,13 @@ async fn event_loop(
                                                 // (probe /v1/models) - but NEVER auto-rewrite a working pin.
                                                 // A pin absent from /v1/models may be a valid router ALIAS
                                                 // (e.g. a router alias), so absence ≠ stale: only adopt when
-                                                // NO model is pinned (a model is required to chat); otherwise
-                                                // just hint. Probe empty (server down) → leave the pin alone.
+                                                // NO model is pinned and the endpoint serves exactly one;
+                                                // a list of many is the user's pick, never a guess. Probe empty (server down) → leave the pin alone.
                                                 if let Ok(mut cfg2) = config::load() {
                                                     if let Some(url) = cfg2.providers.get(&name).and_then(|pc| pc.base_url.clone()) {
-                                                        let served = providers::list_models(&url).await;
+                                                        let served = crate::served_models(&url).await;
                                                         let pinned = cfg2.providers.get(&name).and_then(|pc| pc.model.clone()).unwrap_or_default();
-                                                        if !served.is_empty() && pinned.is_empty() {
+                                                        if served.len() == 1 && pinned.is_empty() {
                                                             if let Some(first) = served.into_iter().next() {
                                                                 if let Some(pc) = cfg2.providers.get_mut(&name) {
                                                                     pc.model = Some(first.clone());
@@ -2314,8 +2308,8 @@ async fn event_loop(
                                                                 let _ = config::save(&cfg2);
                                                                 app.push(format!("no model pinned - using '{first}'"), App::dim());
                                                             }
-                                                        } else if !served.is_empty() && !served.iter().any(|m| m == &pinned) {
-                                                            app.push(format!("note: '{pinned}' isn't in {name}'s model list - may be a valid alias; if wrong, /model <model>"), App::dim());
+                                                        } else if !pinned.is_empty() && !served.is_empty() && !served.iter().any(|m| m == &pinned) {
+                                                            app.push(format!("note: '{pinned}' isn't in {name}'s model list - may be a valid alias; if wrong, /model set <model>"), App::dim());
                                                         }
                                                     }
                                                 }
@@ -2329,7 +2323,7 @@ async fn event_loop(
                                                         resync_ctx_window(app, compactor).await;
                                                         if app.model.is_empty() {
                                                             app.push(
-                                                                format!("switched machine → {name} · NO MODEL (endpoint served none; set one with /model <model>)"),
+                                                                format!("switched machine → {name} · NO MODEL (set one with /model set <model>)"),
                                                                 App::dim(),
                                                             );
                                                         } else {
@@ -2882,7 +2876,12 @@ async fn resync_ctx_window(app: &mut App, compactor: &Arc<context::Compactor>) {
             .and_then(|p| p.base_url.clone())
         {
             Some(base) => {
-                let probe = providers::probe_max_context(&base, &app.model).await;
+                let probe = providers::probe_max_context(
+                    &base,
+                    &app.model,
+                    crate::key_for_endpoint(&base).as_deref(),
+                )
+                .await;
                 if let Some(why) = probe.reason() {
                     app.push(
                         format!("  context window unset - {why} · /model ctx <tokens> to set it"),
@@ -3951,4 +3950,26 @@ mod agent_pane_tests {
         assert_eq!(truncate_to("abcdefghij", 5), "abcd\u{2026}");
         assert_eq!(truncate_to("abc", 5), "abc");
     }
+}
+
+/// What to do after `/model cloud <vendor>`: the key (unless already set), then the
+/// endpoint, then a model from the vendor's own list.
+fn cloud_next_steps(name: &str, label: &str) -> Vec<String> {
+    let mut lines = vec![format!("added cloud '{name}' ({label}). next:")];
+    let mut step = 1;
+    if auth::api_key_from_env(name).is_none() {
+        let env = config::config_path()
+            .parent()
+            .map(|d| d.join(".env").display().to_string())
+            .unwrap_or_else(|| ".env".into());
+        lines.push(format!(
+            "  {step}) put OXIO_{}_API_KEY=<key> in {env}, then restart oxio",
+            name.to_uppercase().replace('-', "_")
+        ));
+        step += 1;
+    }
+    lines.push(format!("  {step}) /model {name}"));
+    lines.push(format!("  {}) /model models", step + 1));
+    lines.push(format!("  {}) /model set <model>", step + 2));
+    lines
 }

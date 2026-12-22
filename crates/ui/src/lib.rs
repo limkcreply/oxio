@@ -793,12 +793,9 @@ pub async fn reconcile_primary_model(cfg: &mut Config) -> Option<String> {
         pc.base_url.clone()?,
         pc.model.clone().unwrap_or_default(),
     );
-    let served = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        providers::list_models(&url),
-    )
-    .await
-    .ok()?;
+    let served = tokio::time::timeout(std::time::Duration::from_secs(3), served_models(&url))
+        .await
+        .ok()?;
     if served.is_empty() {
         return None; // couldn't verify - leave the pin untouched
     }
@@ -818,7 +815,7 @@ pub async fn reconcile_primary_model(cfg: &mut Config) -> Option<String> {
     // (e.g. a router alias) that never appear in the model list. So DO NOT auto-change it:
     // just hint, per the conservative rule. The user picks a real model with /model if wrong.
     Some(format!(
-        "primary model '{pinned}' isn't in {name}'s model list - may be a valid alias; if wrong, pick one with /model <model>"
+        "primary model '{pinned}' isn't in {name}'s model list - may be a valid alias; if wrong, pick one with /model set <model>"
     ))
 }
 
@@ -1316,7 +1313,8 @@ pub async fn build_kernel(
     // Reads only what the server says.
     if context_window.is_none() {
         if let Some(base) = ppc.base_url.as_deref() {
-            context_window = providers::model_max_context(base, &model).await;
+            context_window =
+                providers::model_max_context(base, &model, key_for_endpoint(base).as_deref()).await;
         }
     }
     // Still unknown (e.g. a cloud vendor that doesn't advertise it): leave it `None` -
@@ -3284,7 +3282,7 @@ async fn onboard_custom() -> anyhow::Result<Option<Config>> {
     }
     print!("  probing {url} … ");
     let _ = std::io::stdout().flush();
-    let models = providers::list_models(&url).await;
+    let models = served_models(&url).await;
     let model = if models.is_empty() {
         println!("unreachable (or serves no models).");
         println!("  endpoint saved with no model - pick one with /model once the server is up.");
@@ -3859,4 +3857,24 @@ mod skill_tests {
         std::fs::remove_dir_all(&base).ok();
         assert_eq!(found["x"].prompt.as_deref(), Some("from a"));
     }
+}
+
+/// The API key of the configured provider serving `base_url`, for the requests a cloud
+/// vendor answers only with it (its model list).
+pub(crate) fn key_for_endpoint(base_url: &str) -> Option<String> {
+    let cfg = config::load().ok()?;
+    let want = base_url.trim_end_matches('/');
+    cfg.providers
+        .iter()
+        .find(|(_, pc)| {
+            pc.auth == AuthKind::ApiKey
+                && pc.base_url.as_deref().map(|u| u.trim_end_matches('/')) == Some(want)
+        })
+        .and_then(|(name, _)| auth::api_key_from_env(name))
+}
+
+/// The models `base_url` serves, asked with its provider's key when it has one.
+pub(crate) async fn served_models(base_url: &str) -> Vec<String> {
+    let key = key_for_endpoint(base_url);
+    providers::list_models(base_url, key.as_deref()).await
 }
