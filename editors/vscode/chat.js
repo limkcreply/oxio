@@ -220,7 +220,7 @@ class ChatProvider {
       <button id="send" class="send" type="submit" title="Send" aria-label="Send"></button>
     </div>
   </div>
-  <div id="status-line"><span id="status"></span><span id="model" hidden></span></div>
+  <div id="status-line"><span id="status"></span><span id="version">${version}</span><span id="model" hidden></span></div>
 </form>
 <script nonce="${nonce}" src="${js}"></script>
 </body>
