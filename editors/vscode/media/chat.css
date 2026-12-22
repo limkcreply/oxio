@@ -693,8 +693,8 @@ button.secondary:hover {
 }
 
 #status-line {
-  display: flex;
-  justify-content: space-between;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
   gap: 12px;
   min-height: 1.2em;
   padding: 4px 4px 0;
@@ -702,7 +702,15 @@ button.secondary:hover {
   color: var(--vscode-descriptionForeground);
 }
 
+#version {
+  grid-column: 2;
+  white-space: nowrap;
+}
+
 #model {
+  grid-column: 3;
+  justify-self: end;
+  min-width: 0;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -736,5 +744,5 @@ button.secondary:hover {
 }
 
 #status {
-  flex: none;
+  grid-column: 1;
 }
