@@ -348,6 +348,7 @@ fn function_call_from_item(item: &Value) -> Option<ToolCall> {
         id,
         name,
         arguments,
+        extra: None,
     })
 }
 

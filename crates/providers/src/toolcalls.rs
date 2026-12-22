@@ -105,6 +105,7 @@ fn parse_xml_function(text: &str) -> (Vec<ToolCall>, String) {
                 id: format!("call_{n}"),
                 name,
                 arguments: Value::Object(args),
+                extra: None,
             });
         }
         search = &search[next..];
@@ -137,6 +138,7 @@ fn parse_json_tool_call(text: &str) -> (Vec<ToolCall>, String) {
                     id: format!("call_{n}"),
                     name: name.to_string(),
                     arguments: v.get("arguments").cloned().unwrap_or_else(|| json!({})),
+                    extra: None,
                 });
             }
         }
