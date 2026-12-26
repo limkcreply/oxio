@@ -1,7 +1,8 @@
 //! `oxio --stream-json`: the agent without its terminal screen, for editor panels.
 //! One JSON object per line in each direction.
 //!
-//! In:  `{"type":"prompt","text":..}`, `{"type":"approve","id":N,"decision":"once|deny"}`,
+//! In:  `{"type":"prompt","text":..,"files":[path,..]}` (`files` optional),
+//!      `{"type":"approve","id":N,"decision":"once|deny"}`,
 //!      `{"type":"answer","id":N,"text":..|null}`, `{"type":"cancel"}`
 //! Out: `ready`, `text`, `thinking`, `notice`, `agent`, `usage`, `approval`, `question`,
 //!      `turn_end`, `error`
@@ -168,13 +169,24 @@ pub async fn run_stream_json(cfg: &Config) -> anyhow::Result<()> {
                 };
                 match msg["type"].as_str().unwrap_or("") {
                     "prompt" => {
-                        let text = msg["text"].as_str().unwrap_or("").to_string();
-                        if text.trim().is_empty() {
+                        let mut text = msg["text"].as_str().unwrap_or("").to_string();
+                        let files: Vec<String> = msg["files"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(|f| f.as_str().map(str::to_string)).collect())
+                            .unwrap_or_default();
+                        if text.trim().is_empty() && files.is_empty() {
                             continue;
                         }
                         if cancel.is_some() {
                             let _ = out.send(json!({"type": "error", "message": "a turn is already running"}));
                             continue;
+                        }
+                        if !files.is_empty() {
+                            let (with_files, report) = crate::intake::attach(&files, &text);
+                            for line in report {
+                                let _ = out.send(json!({"type": "notice", "level": "info", "text": line}));
+                            }
+                            text = with_files;
                         }
                         let ctx = Ctx::default().with_progress(Arc::new(JsonSink(out.clone())));
                         cancel = Some(ctx.cancel.clone());

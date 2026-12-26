@@ -26,6 +26,53 @@ function oxioCommand() {
   return fs.existsSync(installed) ? installed : exe;
 }
 
+// Mirrors intake::check in crates/ui/src/intake.rs so a file oxio can't read never gets a
+// chip. oxio checks again when the message arrives. Keep the two in step.
+const IMAGE_EXTS = ["png", "jpg", "jpeg", "gif", "webp"];
+const DOC_EXTS = ["pdf", "docx", "xlsx", "xlsm", "xls", "ods"];
+const READABLE = "oxio reads images (png, jpg, gif, webp), PDF, Word, spreadsheets and text files";
+
+function looksLikeImage(head) {
+  const at = (i, s) => head.subarray(i, i + s.length).equals(Buffer.from(s, "latin1"));
+  return (
+    at(0, "\x89PNG\r\n\x1a\n") || at(0, "\xff\xd8\xff") || at(0, "GIF8") || (at(0, "RIFF") && at(8, "WEBP"))
+  );
+}
+
+function looksLikeText(head) {
+  if (head.includes(0)) return false;
+  try {
+    // stream: the sample can end in the middle of a multi-byte character.
+    new TextDecoder("utf-8", { fatal: true }).decode(head, { stream: true });
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}
+
+function refusal(file) {
+  const name = path.basename(file);
+  let head;
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile()) return `${name} is not a file`;
+    if (st.size === 0) return `${name} is empty`;
+    head = Buffer.alloc(Math.min(8192, st.size));
+    const fd = fs.openSync(file, "r");
+    try {
+      fs.readSync(fd, head, 0, head.length, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (e) {
+    return `${name} could not be read: ${e.message}`;
+  }
+  const ext = path.extname(file).slice(1).toLowerCase();
+  if (IMAGE_EXTS.includes(ext)) return looksLikeImage(head) ? null : `${name} is named as an image but isn't one`;
+  if (DOC_EXTS.includes(ext)) return null;
+  return looksLikeText(head) ? null : `${name} can't be attached: ${READABLE}`;
+}
+
 class ChatProvider {
   constructor(context, currentSelection) {
     this.context = context;
@@ -51,6 +98,43 @@ class ChatProvider {
     msg.at = msg.at ?? Date.now();
     this.log.push(msg);
     this.view?.webview.postMessage(msg);
+  }
+
+  attached(paths) {
+    const files = [];
+    const refused = [];
+    for (const p of paths.filter(Boolean)) {
+      const why = refusal(p);
+      if (why) refused.push(why);
+      else files.push({ path: p, name: path.basename(p) });
+    }
+    if (files.length || refused.length) this.view?.webview.postMessage({ type: "attached", files, refused });
+  }
+
+  // A drop from Finder or File Explorer, or a pasted image, arrives as bytes without a
+  // path, so it is saved under the temp dir and attached from there.
+  saveDropped(name, base64) {
+    const MAX = 20 * 1024 * 1024;
+    const bytes = Buffer.from(base64, "base64");
+    if (!bytes.length || bytes.length > MAX) {
+      this.view?.webview.postMessage({
+        type: "error",
+        message: `Could not attach ${name}: ${bytes.length ? "larger than 20 MB" : "no data in the drop"}.`,
+      });
+      return;
+    }
+    const dir = path.join(os.tmpdir(), "oxio-attachments");
+    fs.mkdirSync(dir, { recursive: true });
+    const safe = path.basename(name).replace(/[^\w.@-]+/g, "_") || "attachment";
+    const file = path.join(dir, `${Date.now()}-${safe}`);
+    fs.writeFileSync(file, bytes);
+    const why = refusal(file);
+    if (why) {
+      fs.rmSync(file, { force: true });
+      this.view?.webview.postMessage({ type: "attached", files: [], refused: [why.replace(path.basename(file), safe)] });
+      return;
+    }
+    this.attached([file]);
   }
 
   pushContext() {
@@ -122,10 +206,33 @@ class ChatProvider {
           chip = `Selected ${n} ${n === 1 ? "line" : "lines"} from ${sel.file}`;
           text = `[selected in editor: ${sel.file} lines ${sel.startLine}-${sel.endLine}]\n${sel.text}\n\n${m.text}`;
         }
-        this.post({ type: "user", text: m.text, chip });
-        this.send({ type: "prompt", text });
+        const files = Array.isArray(m.files) ? m.files.map(String) : [];
+        this.post({ type: "user", text: m.text, chip, files: files.map((f) => path.basename(f)) });
+        this.send({ type: "prompt", text, files });
         break;
       }
+      case "pickFiles":
+        vscode.window
+          .showOpenDialog({ canSelectMany: true, openLabel: "Attach" })
+          .then((uris) => this.attached((uris || []).map((u) => u.fsPath)));
+        break;
+      case "dropUris":
+        this.attached(
+          (m.uris || [])
+            .map((s) => {
+              try {
+                return vscode.Uri.parse(s);
+              } catch (_e) {
+                return null;
+              }
+            })
+            .filter((u) => u && u.scheme === "file")
+            .map((u) => u.fsPath),
+        );
+        break;
+      case "dropBytes":
+        this.saveDropped(String(m.name || "attachment"), String(m.data || ""));
+        break;
       case "approve":
         this.post({ type: "decided", id: m.id, decision: m.decision });
         this.send({ type: "approve", id: m.id, decision: m.decision });
@@ -213,8 +320,10 @@ class ChatProvider {
 <form id="composer">
   <div id="queue"></div>
   <div class="box">
+    <div id="attachments"></div>
     <textarea id="input" rows="1" placeholder="Ask oxio…"></textarea>
     <div class="row">
+      <button id="attach" class="icon-btn" type="button" title="Attach files (or drop them here, holding Shift)" aria-label="Attach files"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 7.5l-5.6 5.6a3.5 3.5 0 0 1-5-5L8.6 2.4a2.3 2.3 0 0 1 3.3 3.3L6.3 11.3a1.2 1.2 0 0 1-1.7-1.7l5.1-5.1"/></svg></button>
       <span id="ctx" class="chip" hidden></span>
       <span class="grow"></span>
       <button id="send" class="send" type="submit" title="Send" aria-label="Send"></button>

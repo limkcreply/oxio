@@ -23,6 +23,8 @@ pub use tui::run_tui;
 /// Editor selection bridge (VS Code and any editor extension that serves the selection).
 pub mod ide;
 
+mod intake;
+
 mod headless;
 pub use headless::run_stream_json;
 
