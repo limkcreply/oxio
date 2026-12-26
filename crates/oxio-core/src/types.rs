@@ -257,6 +257,9 @@ pub enum StreamEvent {
         level: NoticeLevel,
         text: String,
     },
+    /// A message the user sent while the turn ran has just reached the model. The UI shows
+    /// it here, where the model first sees it, not where it was typed.
+    UserMessageArrived(String),
 }
 
 /// Severity/kind of a [`StreamEvent::Notice`], so the UI can style it.

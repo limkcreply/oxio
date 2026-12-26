@@ -253,6 +253,10 @@ pub struct Defaults {
     /// status line. Empty → prompt.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub approval: String,
+    /// How a message sent while a turn runs reaches the model: `wrap` (default) adds a note
+    /// saying it arrived mid-turn, `bare` passes the user's text exactly as typed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mid_turn: Option<String>,
     /// Corrective-hint layer toggle. Default on (`None` = on): a tool's error output is
     /// augmented with a per-tool usage hint to guide the model's retry. Set
     /// `tool_hints = false` for a strong model that needs no coaching.
@@ -474,6 +478,7 @@ impl Config {
                 vision_provider: None,
                 auto_memory: false,
                 approval: String::new(),
+                mid_turn: None,
                 tool_hints: None,
                 suggestions: None,
             },

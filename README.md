@@ -94,7 +94,10 @@ oxio                 # interactive session
 oxio "a prompt"      # one-shot
 oxio --continue      # resume the latest session
 oxio doctor          # check endpoints, config, and connected MCP servers
+oxio --stream-json   # JSON lines on stdin/stdout, for scripts and editor panels
 ```
+
+Unattended runs (CI, a throwaway container) add `--approval accept`. The `--stream-json` protocol is in [docs/stream-json.md](docs/stream-json.md).
 
 ![session](assets/session.png)
 

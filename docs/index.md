@@ -12,3 +12,4 @@
 | memory | Project and global memory |
 | permissions | What asks for approval, approval modes, `/undo` |
 | vscode | VS Code chat panel and editor companion |
+| stream-json | `--stream-json` protocol for scripts, bots and editor panels |

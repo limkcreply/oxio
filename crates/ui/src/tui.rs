@@ -31,12 +31,12 @@ use std::collections::BTreeMap;
 
 use tokio_util::sync::CancellationToken;
 
-use oxio_core::{Ctx, Kernel, NoticeLevel, StreamEvent, StreamSink};
+use oxio_core::{Ctx, Inbound, Kernel, NoticeLevel, StreamEvent, StreamSink};
 
 use crate::intake::{check, inject_file, Kind, IMAGE_EXTS};
 use crate::{IMAGE_MARKER_CLOSE, IMAGE_MARKER_OPEN};
 use config::{Config, RateCfg};
-use safety::{AllowAll, ApprovalRequest, Approver, Decision, DenyAll, SnapshotStore};
+use safety::{ApprovalRequest, Approver, Decision, SnapshotStore};
 use tokio::sync::oneshot;
 
 use crate::cost_usd;
@@ -363,6 +363,11 @@ const SLASH_CMDS: &[SlashCmd] = &[
         name: "undo",
         args: "",
         desc: "Revert the last file write",
+    },
+    SlashCmd {
+        name: "stop",
+        args: "<task>",
+        desc: "Stop a background task or agent",
     },
     SlashCmd {
         name: "open",
@@ -1116,6 +1121,8 @@ struct App {
     host: String,
     session_id: String,
     approval: &'static str,
+    // Manual/Auto, flipped by Shift+Tab. `None` in deny mode, which has no switch.
+    auto: Option<Arc<std::sync::atomic::AtomicBool>>,
     tz_offset: i64,
     statusline: Option<String>,
     cost_label: &'static str,
@@ -1133,6 +1140,10 @@ struct App {
     // when the turn finishes. Up recalls the
     // last one into the composer to edit/hold.
     queued: std::collections::VecDeque<String>,
+    // The running turn's inbox: messages typed now reach the model at its next step.
+    inbox: Option<oxio_core::Inbox>,
+    // Background tasks (shell commands, sub-agents), listed under the composer while they run.
+    tasks: Option<Arc<tools::Tasks>>,
     // unsent composer text, stashed when browsing history so arrowing back down past
     // the newest entry restores what you were typing (not a blank line).
     draft: Option<String>,
@@ -1144,6 +1155,18 @@ struct App {
 }
 
 impl App {
+    /// Messages the user sent that the model has not received yet.
+    fn waiting(&self) -> usize {
+        let in_turn = self.inbox.as_ref().map_or(0, |i| {
+            i.lock()
+                .unwrap()
+                .iter()
+                .filter(|x| matches!(x, Inbound::User(_)))
+                .count()
+        });
+        in_turn + self.queued.len()
+    }
+
     fn dim() -> Style {
         Style::default().add_modifier(Modifier::DIM)
     }
@@ -1257,11 +1280,7 @@ pub async fn run_tui(
     // Approval mode is config-driven. Interactive mode uses a TUI modal (not
     // stdin), routed to the event loop over this channel.
     let (appr_tx, appr_rx) = tokio::sync::mpsc::unbounded_channel::<ApprovalMsg>();
-    let approver: Arc<dyn Approver> = match cfg.defaults.approval.as_str() {
-        "accept" => Arc::new(AllowAll),
-        "deny" => Arc::new(DenyAll),
-        _ => Arc::new(TuiApprover { tx: appr_tx }),
-    };
+    let (approver, auto_switch) = crate::approver_for(cfg, Arc::new(TuiApprover { tx: appr_tx }));
     let approval_mode = approver.mode();
     // Editor connected? Show write approvals on BOTH the editor diff and the CLI prompt at once;
     // `appr_cancel` lets the editor's decision clear the CLI prompt. Otherwise the terminal alone.
@@ -1289,6 +1308,8 @@ pub async fn run_tui(
     let (kernel, session, compactor, snapshots, ctl) =
         crate::build_kernel(cfg, approver, Some(ask_tx), Some(mcp_tx)).await?;
     let kernel = Arc::new(kernel);
+    let (task_tx, task_rx) = tokio::sync::mpsc::unbounded_channel::<tools::TaskDone>();
+    ctl.tasks.on_finished(task_tx);
 
     // Cloud/vision fallback: (provider, model, name) when a distinct vision_provider
     // is configured, else None. Used when the local model can't handle an image.
@@ -1299,7 +1320,9 @@ pub async fn run_tui(
     // runtime; whether it actually GENERATES is gated by `app.suggest` at turn-end.
     let suggest_provider = crate::primary_provider(cfg).await;
 
-    crate::apply_resume(&session, continue_session, &resume);
+    if let Err(e) = crate::apply_resume(&session, continue_session, &resume) {
+        eprintln!("{e}");
+    }
 
     let (pname, pc) = cfg.primary().ok_or_else(|| {
         anyhow::anyhow!("no primary provider configured - see `oxio config show`")
@@ -1346,6 +1369,7 @@ pub async fn run_tui(
         project: git_root(),
         host: hostname(),
         approval: approval_mode, // derived from the live approver, not hardcoded
+        auto: auto_switch,
         tz_offset: tz_offset_secs(),
         session_id: session
             .transcript_path()
@@ -1367,6 +1391,8 @@ pub async fn run_tui(
         turns: 0,
         tool_calls: 0,
         queued: std::collections::VecDeque::new(),
+        inbox: None,
+        tasks: Some(ctl.tasks.clone()),
         draft: None,
         ghost: None,
         suggest: cfg.defaults.suggestions.unwrap_or(false),
@@ -1481,6 +1507,7 @@ pub async fn run_tui(
         appr_cancel_rx,
         ask_rx,
         mcp_rx,
+        task_rx,
         vision_fb,
         primary_vision,
         suggest_provider,
@@ -1563,6 +1590,7 @@ async fn event_loop(
     mut appr_cancel_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
     mut ask_rx: tokio::sync::mpsc::UnboundedReceiver<crate::AskRequest>,
     mut mcp_rx: tokio::sync::mpsc::UnboundedReceiver<(String, Result<usize, String>)>,
+    mut task_rx: tokio::sync::mpsc::UnboundedReceiver<tools::TaskDone>,
     vision_fb: Option<(Arc<dyn oxio_core::Provider>, String, String)>,
     primary_vision: Option<bool>,
     suggest_provider: Option<(Arc<dyn oxio_core::Provider>, String)>,
@@ -1595,38 +1623,49 @@ async fn event_loop(
     // The single submit path: echo the prompt,
     // attach any dropped images, spawn the turn, and return the new stream receiver +
     // cancel token. Called from Enter (idle) AND from the type-ahead queue flush.
+    // `from_user` is false for a turn a finished background task starts: it must not take
+    // the user's pending images or pastes, echo as their prompt, or enter their history.
     let start_turn = |app: &mut App,
                       text: String,
-                      selection: Option<crate::ide::Selection>|
+                      selection: Option<crate::ide::Selection>,
+                      from_user: bool|
      -> (
         tokio::sync::mpsc::UnboundedReceiver<StreamEvent>,
         CancellationToken,
     ) {
-        // History gets the pasted content, not the chip: a recalled chip has nothing behind it.
-        let recalled = expand_pastes(&text, &app.pending_pastes);
-        record_prompt(app, &recalled); // in-memory + cross-session recall (resets hist_idx)
-                                       // Editor selection (VS Code, etc.): pulled at submit by the caller and passed in. Shown as
-                                       // a chip and added to the model context. The `❯ {text}` echo stays clean; only turn_text
-                                       // carries the code.
-        app.begin(Part::Prompt);
-        app.push(format!("❯ {text}"), user_hl());
-        if let Some(sel) = &selection {
-            app.push(format!("  {}", sel.chip()), App::dim());
+        if from_user {
+            // History gets the pasted content, not the chip: a recalled chip has nothing behind it.
+            let recalled = expand_pastes(&text, &app.pending_pastes);
+            record_prompt(app, &recalled); // in-memory + cross-session recall (resets hist_idx)
+                                           // Editor selection (VS Code, etc.): pulled at submit by the caller and passed in.
+                                           // Shown as a chip and added to the model context. The `❯ {text}` echo stays clean;
+                                           // only turn_text carries the code.
+            app.begin(Part::Prompt);
+            app.push(format!("❯ {text}"), user_hl());
+            if let Some(sel) = &selection {
+                app.push(format!("  {}", sel.chip()), App::dim());
+            }
         }
-        let mut images: Vec<String> = std::mem::take(&mut app.pending_images);
+        let mut images: Vec<String> = if from_user {
+            std::mem::take(&mut app.pending_images)
+        } else {
+            Vec::new()
+        };
         let mut turn_text = text.clone();
         if let Some(sel) = &selection {
             turn_text = format!("{}{}", sel.context_block(), turn_text);
         }
         // Expand collapsed-paste chips back to full text for the MODEL; the transcript echo
         // (`❯ {text}`) keeps the compact `[pasted #N +M lines]` chip, so the screen stays clean.
-        turn_text = expand_pastes(&turn_text, &app.pending_pastes);
-        app.pending_pastes.clear();
+        if from_user {
+            turn_text = expand_pastes(&turn_text, &app.pending_pastes);
+            app.pending_pastes.clear();
+        }
         // Agentic file intake: if the whole message is a file path (drag-drop often arrives
         // as typed text, so it misses the paste-time image capture), ACT on it - don't make
         // the model ask "shall I open this?". Image → vision route (below); pdf/docx/xlsx →
         // extract the text locally and hand it straight to the model.
-        if let Some(fpath) = parse_dropped_path(&text) {
+        if let Some(fpath) = parse_dropped_path(&text).filter(|_| from_user) {
             let p = std::path::Path::new(&fpath);
             if p.is_file() {
                 match check(p) {
@@ -1681,7 +1720,11 @@ async fn event_loop(
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         // Attach the UI channel as the turn's progress sink so a spawned sub-agent's
         // activity (tagged by name) forwards here live instead of running silent.
-        let ctx = Ctx::default().with_progress(Arc::new(TuiSink { tx: tx.clone() }));
+        let inbox = oxio_core::Inbox::default();
+        app.inbox = Some(inbox.clone());
+        let ctx = Ctx::default()
+            .with_progress(Arc::new(TuiSink { tx: tx.clone() }))
+            .with_inbox(inbox);
         let cancel_tok = ctx.cancel.clone();
         let k = kernel.clone();
         let vfb = vision_fb.clone();
@@ -1797,6 +1840,7 @@ async fn event_loop(
         let want_h = (visual_rows as u16)
             .saturating_add(6)
             .saturating_add(agent_panel_rows(&app.agents))
+            .saturating_add(task_rows(app).len() as u16)
             .clamp(5, rows.saturating_sub(1).max(5));
         if want_h != vp_h {
             let old_top = term.get_frame().area().top();
@@ -1874,6 +1918,23 @@ async fn event_loop(
                     }
                 } else if let Some(Ok(Event::Key(k))) = maybe_key {
                     if k.kind == KeyEventKind::Release { continue; }
+                    // Shift+Tab: Manual <-> Auto, from the next action on, sub-agents included.
+                    if k.code == KeyCode::BackTab {
+                        if let Some(auto) = &app.auto {
+                            let now = !auto.load(std::sync::atomic::Ordering::SeqCst);
+                            auto.store(now, std::sync::atomic::Ordering::SeqCst);
+                            app.begin(Part::Note);
+                            app.push(
+                                if now {
+                                    "Auto: everything runs without asking (Shift+Tab for Manual)"
+                                } else {
+                                    "Manual: changes ask first, reads run (Shift+Tab for Auto)"
+                                },
+                                App::dim(),
+                            );
+                        }
+                        continue;
+                    }
                     // A pending write-approval: ONLY y / n / Esc decide, Tab hands the keys to
                     // the composer. Stray keys are IGNORED - never an accidental reject (VS Code
                     // turns two-finger scroll into arrow keys). Scrolling itself is native.
@@ -2087,12 +2148,22 @@ async fn event_loop(
                             let is_slash_cmd = text.strip_prefix('/').is_some_and(|c| {
                                 !c.split_whitespace().next().unwrap_or("").contains('/')
                             });
-                            // Type-ahead: while a turn streams, latch a normal message to
-                            // auto-send when it finishes. Up
-                            // recalls it. Slash commands still run immediately, mid-turn.
+                            // While a turn runs, a normal message joins it at the next step. Up
+                            // recalls it until then. Slash commands still run immediately.
                             if app.working.is_some() && !is_slash_cmd {
-                                // Recorded on flush by start_turn, not here, to avoid a double entry.
-                                app.queued.push_back(text);
+                                // Images are attached when a turn starts, so a message carrying
+                                // one waits for the next turn instead of joining this one.
+                                match app.inbox.clone().filter(|_| app.pending_images.is_empty()) {
+                                    Some(inbox) => {
+                                        // The model needs the pasted text, not its chip.
+                                        let full = expand_pastes(&text, &app.pending_pastes);
+                                        app.pending_pastes.clear();
+                                        record_prompt(app, &full);
+                                        inbox.lock().unwrap().push(Inbound::User(full));
+                                    }
+                                    // Recorded on flush by start_turn, not here, to avoid a double entry.
+                                    None => app.queued.push_back(text),
+                                }
                                 app.input.clear();
                                 app.cursor = 0;
                                 app.hist_idx = None;
@@ -2437,6 +2508,7 @@ async fn event_loop(
                                             "  /remember     save a durable fact to memory: /remember <fact>  (·/remember global for user-wide)",
                                             "  /compact      summarize the session now to reclaim context budget",
                                             "  /undo         revert the last file write a tool made",
+                                            "  /stop <task>  stop a background task or agent (number from the list under the input)",
                                             "  /open         reopen the last rendered page in the browser: /open [title]",
                                             "  /suggest      toggle ghost next-prompt suggestions (Tab accepts)",
                                             "  /imageQ       set generated-image quality: /imageQ low | medium | high",
@@ -2453,6 +2525,15 @@ async fn event_loop(
                                     }
                                     "undo" => {
                                         let m = snapshots.undo().unwrap_or_else(|| "(nothing to undo)".into());
+                                        app.push(m, App::dim());
+                                    }
+                                    "stop" => {
+                                        let arg = text.split_whitespace().nth(1).unwrap_or("");
+                                        let m = match (arg.parse::<u64>(), &app.tasks) {
+                                            (Ok(id), Some(t)) if t.stop(id) => format!("stopped task {id}"),
+                                            (Ok(id), _) => format!("no task {id}"),
+                                            _ => "usage: /stop <task number>".to_string(),
+                                        };
                                         app.push(m, App::dim());
                                     }
                                     "compact" => {
@@ -2502,7 +2583,7 @@ async fn event_loop(
                             app.input.clear();
                             app.cursor = 0;
                             let sel = crate::ide::fetch_selection().await;
-                            let (rx, tok) = start_turn(app, text, sel);
+                            let (rx, tok) = start_turn(app, text, sel, true);
                             sink_rx = rx;
                             cancel = Some(tok);
                         }
@@ -2524,10 +2605,18 @@ async fn event_loop(
                                 Some(i) => i,
                             });
                         }
-                        (KeyCode::Up, _) if app.input.is_empty() && !app.queued.is_empty() => {
-                            // Recall the last latched (queued) message into the composer to
-                            // edit it or hold it back.
-                            if let Some(last) = app.queued.pop_back() {
+                        (KeyCode::Up, _) if app.input.is_empty() && app.waiting() > 0 => {
+                            // Recall the last message not yet delivered, to edit or hold it back.
+                            // Only the user's own messages come back, never an oxio notice.
+                            let from_inbox = app.inbox.as_ref().and_then(|i| {
+                                let mut items = i.lock().unwrap();
+                                let at = items.iter().rposition(|x| matches!(x, Inbound::User(_)))?;
+                                match items.remove(at) {
+                                    Inbound::User(text) => Some(text),
+                                    Inbound::Notice(_) => None,
+                                }
+                            });
+                            if let Some(last) = from_inbox.or_else(|| app.queued.pop_back()) {
                                 app.input = last;
                                 app.cursor = app.input.len();
                             }
@@ -2651,6 +2740,10 @@ async fn event_loop(
                             app.push(line.to_string(), style);
                         }
                     }
+                    StreamEvent::UserMessageArrived(text) => {
+                        app.begin(Part::Prompt);
+                        app.push(format!("❯ {text}"), user_hl());
+                    }
                     StreamEvent::AgentActivity { agent, text, .. } => {
                         if text.starts_with('\u{2192}') {
                             app.tool_calls += 1;
@@ -2714,10 +2807,29 @@ async fn event_loop(
                 if !focused {
                     let _ = crossterm::execute!(term.backend_mut(), crossterm::style::Print("\u{7}"));
                 }
-                // Type-ahead: auto-send the next message queued during the turn.
-                if let Some(next) = app.queued.pop_front() {
+                // Anything that came in after the turn's last step goes out next: oxio's own
+                // notices first, as one turn, then the user's messages in order.
+                let mut notices = Vec::new();
+                if let Some(inbox) = app.inbox.take() {
+                    let left = std::mem::take(&mut *inbox.lock().unwrap());
+                    let mut users = 0;
+                    for item in left {
+                        match item {
+                            Inbound::User(text) => {
+                                app.queued.insert(users, text);
+                                users += 1;
+                            }
+                            Inbound::Notice(text) => notices.push(text),
+                        }
+                    }
+                }
+                if !notices.is_empty() {
+                    let (rx, tok) = start_turn(app, notices.join("\n\n"), None, false);
+                    sink_rx = rx;
+                    cancel = Some(tok);
+                } else if let Some(next) = app.queued.pop_front() {
                     let sel = crate::ide::fetch_selection().await;
-                    let (rx, tok) = start_turn(app, next, sel);
+                    let (rx, tok) = start_turn(app, next, sel, true);
                     sink_rx = rx;
                     cancel = Some(tok);
                 } else if app.suggest {
@@ -2737,13 +2849,28 @@ async fn event_loop(
                     }
                 }
             }
+            Some(td) = task_rx.recv() => {
+                let (text, line) = crate::task_notice(&td);
+                app.begin(Part::Note);
+                app.push(line, App::dim());
+                match (&app.working, &app.inbox) {
+                    (Some(_), Some(inbox)) => inbox.lock().unwrap().push(Inbound::Notice(text)),
+                    _ => {
+                        let (rx, tok) = start_turn(app, text, None, false);
+                        sink_rx = rx;
+                        cancel = Some(tok);
+                    }
+                }
+            }
             Some(g) = ghost_rx.recv() => {
                 // Only show the suggestion if the user hasn't started typing in the meantime.
                 if app.input.is_empty() && app.working.is_none() {
                     app.ghost = Some(g);
                 }
             }
-            Some((req, resp)) = appr_rx.recv() => {
+            // One card at a time. Main and background agents can ask together, and taking a
+            // second request would drop the first one's reply, which reads as a refusal.
+            Some((req, resp)) = appr_rx.recv(), if app.pending.is_none() => {
                 // Show a colored diff preview of the pending edit so the user SEES which
                 // lines change (red removed, green added) before allowing - not blind.
                 let diff = tools::diff_preview(&req.tool, &req.input);
@@ -2876,6 +3003,33 @@ fn resume_after_ask(app: &mut App) {
 
 /// Rows the agent panel needs: a header per agent plus its kept action lines, inside a
 /// border. Zero when nothing is running, so a normal turn looks exactly as before.
+/// One line per running background task, under the composer. Long lists end in a count.
+fn task_rows(app: &App) -> Vec<Line<'static>> {
+    const SHOWN: usize = 4;
+    let running = app.tasks.as_ref().map(|t| t.running()).unwrap_or_default();
+    let mut lines: Vec<Line<'static>> = running
+        .iter()
+        .take(SHOWN)
+        .map(|(id, label, secs)| {
+            Line::styled(
+                format!(
+                    "  ⏵ {id} {} · {} · /stop {id}",
+                    truncate_to(label, 60),
+                    fmt_elapsed(*secs)
+                ),
+                App::dim(),
+            )
+        })
+        .collect();
+    if running.len() > SHOWN {
+        lines.push(Line::styled(
+            format!("  … {} more running", running.len() - SHOWN),
+            App::dim(),
+        ));
+    }
+    lines
+}
+
 fn agent_panel_rows(agents: &[AgentPane]) -> u16 {
     if agents.is_empty() {
         return 0;
@@ -2942,6 +3096,8 @@ fn draw(f: &mut ratatui::Frame, app: &App) {
         (input_rows + 2).clamp(3, max_input)
     };
     let agents_h = agent_panel_rows(&app.agents).min(area.height.saturating_sub(input_h + 4));
+    let tasks = task_rows(app);
+    let tasks_h = (tasks.len() as u16).min(area.height.saturating_sub(input_h + agents_h + 4));
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -2955,9 +3111,13 @@ fn draw(f: &mut ratatui::Frame, app: &App) {
             Constraint::Length(1),
             Constraint::Length(agents_h), // live sub-agent panes (0 when none)
             Constraint::Length(input_h),  // framed composer
+            Constraint::Length(tasks_h),  // background tasks running (0 when none)
             Constraint::Length(1),        // status bar
         ])
         .split(area);
+    if tasks_h > 0 {
+        f.render_widget(Paragraph::new(tasks), chunks[5]);
+    }
     if agents_h > 0 {
         let running = app.agents.iter().filter(|a| !a.done).count();
         let total = app.agents.len();
@@ -3029,15 +3189,15 @@ fn draw(f: &mut ratatui::Frame, app: &App) {
             ),
             App::dim(),
         ));
-        if !app.queued.is_empty() {
+        if app.waiting() > 0 {
             spans.push(Span::styled(
-                format!(" · {} queued", app.queued.len()),
+                format!(" · {} waiting for the next step", app.waiting()),
                 App::dim(),
             ));
         }
         Line::from(spans)
-    } else if !app.queued.is_empty() {
-        Line::styled(format!("⏎ {} queued", app.queued.len()), App::dim())
+    } else if app.waiting() > 0 {
+        Line::styled(format!("⏎ {} queued", app.waiting()), App::dim())
     } else if let Some(t) = &app.last_turn {
         Line::styled(format!("\u{2713} {t}"), App::dim())
     } else {
@@ -3198,14 +3358,23 @@ fn draw(f: &mut ratatui::Frame, app: &App) {
     }
 
     // Status bar.
-    f.render_widget(Paragraph::new(status_line(app)), chunks[5]);
+    f.render_widget(Paragraph::new(status_line(app)), chunks[6]);
 }
 
 /// Config-driven status line: expand the user's
 /// `[statusline]` template over live telemetry, or a sensible default. NOT hardcoded.
 /// Placeholders: {time} {model} {provider} {profile} {cwd} {ctx_pct} {ctx_bar}
 /// {in} {out} {cost} {cost_label}.
-const DEFAULT_STATUSLINE: &str = "{time} · {model} · {ctx_bar} {ctx_pct} · {cost}";
+const DEFAULT_STATUSLINE: &str = "{time} · {model} · {approval} · {ctx_bar} {ctx_pct} · {cost}";
+
+/// The live approval mode for the status line: `manual` or `auto`, or `deny`.
+fn approval_label(app: &App) -> &'static str {
+    match &app.auto {
+        Some(a) if a.load(std::sync::atomic::Ordering::SeqCst) => "auto",
+        Some(_) => "manual",
+        None => app.approval,
+    }
+}
 
 fn status_line(app: &App) -> Line<'static> {
     let bar_w = 12usize;
@@ -3310,7 +3479,7 @@ fn status_line(app: &App) -> Line<'static> {
         .replace("{cwd}", &app.cwd)
         .replace("{git_branch}", &app.git_branch) // git-branch
         .replace("{project}", &app.project) // project-root
-        .replace("{approval}", app.approval) // approval-mode
+        .replace("{approval}", approval_label(app)) // approval-mode
         .replace("{host}", &app.host) // hostname
         .replace("{session}", &app.session_id) // thread-id
         .replace("{version}", env!("CARGO_PKG_VERSION")) // version
