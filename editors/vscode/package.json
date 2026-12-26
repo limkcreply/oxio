@@ -2,7 +2,7 @@
   "name": "oxio",
   "displayName": "oxio",
   "description": "oxio in VS Code: a chat panel in the sidebar, the active selection sent to the oxio CLI, and file changes shown as a native diff you accept or reject.",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "publisher": "limkc",
   "engines": {
     "vscode": "^1.80.0"
