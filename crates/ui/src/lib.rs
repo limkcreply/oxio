@@ -32,6 +32,69 @@ mod mcp_state;
 mod oxio_help;
 pub use mcp_state::{McpState, ServerState};
 
+/// A finished background task as (what the model is told, the one line the user sees).
+/// The model text says plainly that it is not from the user, so it is never mistaken for
+/// an instruction or an approval.
+pub fn task_notice(td: &tools::TaskDone) -> (String, String) {
+    const TAIL: usize = 6000;
+    let out = td.output.trim();
+    let shown = if out.len() > TAIL {
+        let cut = out.len() - TAIL;
+        let start = (cut..out.len())
+            .find(|&i| out.is_char_boundary(i))
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join("oxio-tasks");
+        let file = dir.join(format!("task-{}-{}.txt", std::process::id(), td.id));
+        let saved = std::fs::create_dir_all(&dir)
+            .and_then(|_| std::fs::write(&file, out))
+            .is_ok();
+        let whole = if saved {
+            format!(
+                "\n\n(The start is cut. The full result is in {}, read it with read_file.)",
+                file.display()
+            )
+        } else {
+            String::new()
+        };
+        format!("…{}{whole}", &out[start..])
+    } else {
+        out.to_string()
+    };
+    let text = format!(
+        "[Automatic notice from oxio, not a message from the user] Background task {} has \
+finished: {}\n\n{}\n\nCarry on with the work that was waiting for this. If nothing needs doing, \
+say so in one line.",
+        td.id, td.label, shown
+    );
+    let line = format!("⏱ background task {} finished: {}", td.id, td.label);
+    (text, line)
+}
+
+#[cfg(test)]
+mod task_notice_tests {
+    #[test]
+    fn the_notice_says_it_is_not_the_user_and_keeps_the_end_of_long_output() {
+        let td = tools::TaskDone {
+            id: 3,
+            label: "cargo build".into(),
+            output: format!("{}last line", "é".repeat(5000)),
+        };
+        let (text, line) = super::task_notice(&td);
+        assert!(text.starts_with("[Automatic notice from oxio, not a message from the user]"));
+        assert!(text.contains("Background task 3 has finished: cargo build"));
+        assert!(text.contains("…") && text.contains("last line"));
+        assert_eq!(line, "⏱ background task 3 finished: cargo build");
+
+        let path = text
+            .split("The full result is in ")
+            .nth(1)
+            .and_then(|rest| rest.split(", read it").next())
+            .expect("the notice names the file");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), td.output);
+        std::fs::remove_file(path).ok();
+    }
+}
+
 /// Interactive entry point: the ratatui TUI when built with `tui` (the default),
 /// otherwise the legacy line REPL. `main` calls this and stays feature-agnostic.
 pub async fn run_interactive(
@@ -54,27 +117,42 @@ pub async fn run_interactive(
 /// and loads that session's context into this session, logging to the new file so the
 /// original is untouched. Bare `--resume` picks one to continue; `--continue` reopens the
 /// latest of this folder.
-fn apply_resume(session: &session::SessionStore, continue_session: bool, resume: &Option<String>) {
+///
+/// `Err` says why the requested session could not be loaded. Interactive modes report it and
+/// start fresh. One-shot stops, because a script that asked to continue must not silently
+/// get a new conversation.
+fn apply_resume(
+    session: &session::SessionStore,
+    continue_session: bool,
+    resume: &Option<String>,
+) -> Result<(), String> {
     match resume {
         Some(id) if !id.is_empty() => match session::session_path_by_id(id) {
             Some(p) => session.replace(session::load_transcript(&p)),
-            None => eprintln!(
-                "no session '{id}' in the index ({})",
-                session::session_index_path().display()
-            ),
+            None => {
+                return Err(format!(
+                    "no session '{id}' in the index ({})",
+                    session::session_index_path().display()
+                ))
+            }
         },
         Some(_) => {
             if let Some(p) = pick_session() {
                 session.continue_from(&p);
             }
         }
-        None if continue_session => {
-            if let Some(p) = session::latest_session() {
-                session.continue_from(&p);
+        None if continue_session => match session::latest_session() {
+            Some(p) => session.continue_from(&p),
+            None => {
+                return Err(format!(
+                    "no earlier session to continue in {}",
+                    session::sessions_dir().display()
+                ))
             }
-        }
+        },
         None => {}
     }
+    Ok(())
 }
 
 use std::collections::BTreeMap;
@@ -706,6 +784,68 @@ impl Observer for HookRunner {
     }
 }
 
+/// The user's `before_tool` hooks. Each gets the call as JSON on stdin. Exit 0 lets it
+/// through. Any other exit, or no answer within the timeout, blocks it, and what the hook
+/// printed is the reason. A hook that fails therefore blocks instead of waving calls past.
+struct BeforeToolHooks {
+    runs: Vec<String>,
+}
+
+const HOOK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl BeforeToolHooks {
+    async fn run_one(run: &str, tool: &str, payload: &str) -> Option<String> {
+        use tokio::io::AsyncWriteExt;
+        let sh = tools::shell();
+        let mut child = match tokio::process::Command::new(&sh.program)
+            .args(sh.flags)
+            .arg(run)
+            .env("OXIO_HOOK_EVENT", "before_tool")
+            .env("OXIO_TOOL", tool)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => return Some(format!("the hook `{run}` could not start: {e}")),
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(payload.as_bytes()).await;
+        }
+        let out = match tokio::time::timeout(HOOK_TIMEOUT, child.wait_with_output()).await {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => return Some(format!("the hook `{run}` failed: {e}")),
+            Err(_) => return Some(format!("the hook `{run}` did not answer within 10 seconds")),
+        };
+        if out.status.success() {
+            return None;
+        }
+        let said = [&out.stderr, &out.stdout]
+            .iter()
+            .map(|b| String::from_utf8_lossy(b).trim().to_string())
+            .find(|s| !s.is_empty());
+        Some(said.unwrap_or_else(|| format!("the hook `{run}` exited with {}", out.status)))
+    }
+}
+
+#[async_trait]
+impl safety::CallCheck for BeforeToolHooks {
+    async fn check(&self, tool: &str, input: &Value) -> Option<String> {
+        let cwd = std::env::current_dir()
+            .map(|d| d.display().to_string())
+            .unwrap_or_default();
+        let payload = json!({ "tool": tool, "input": input, "cwd": cwd }).to_string();
+        for run in &self.runs {
+            if let Some(why) = Self::run_one(run, tool, &payload).await {
+                return Some(why);
+            }
+        }
+        None
+    }
+}
+
 /// Resolve the active provider CHAIN (primary + configured fallbacks) from config,
 /// composed into one `Provider`, plus the primary model id (for display / token
 /// budget). Reused by `build_kernel` and by live `/model` endpoint swaps.
@@ -738,6 +878,9 @@ pub struct LiveControls {
     pub thinking: Arc<std::sync::atomic::AtomicU8>,
     /// Live per-server MCP state (connecting / ready / failed).
     pub mcp_state: McpState,
+    /// Background tasks (`bash background:true`, `swarm`, `wake_after`). A front end that
+    /// can start a turn on its own subscribes with `on_finished` to wake the agent.
+    pub tasks: Arc<tools::Tasks>,
     /// Runtime MCP control for the `/mcp` command: connect/disconnect servers live.
     #[cfg(feature = "mcp")]
     pub mcp: Option<McpConnector>,
@@ -1052,6 +1195,11 @@ struct IdeApprover {
 #[async_trait]
 impl Approver for IdeApprover {
     async fn approve(&self, req: &ApprovalRequest) -> Decision {
+        // Auto / accept answer yes at once. Racing the editor would open a diff and close it
+        // again on every write, so there is nothing to show.
+        if matches!(self.inner.mode(), "auto" | "accept") {
+            return self.inner.approve(req).await;
+        }
         // Resolve the proposed (file, after-content) to diff: write_file carries them directly;
         // apply_patch is previewed to the content it would produce. The editor only shows the diff
         // and returns the decision - oxio's tool does the actual write after approval.
@@ -1383,10 +1531,13 @@ pub async fn build_kernel(
         cfg.defaults.agent_tools.as_deref(),
         Some("read") | Some("readonly") | Some("read_only")
     );
+    let sub_approver: Arc<dyn Approver> = Arc::new(AskingAs {
+        agent: "agent".into(),
+        inner: approver.clone(),
+    });
     let sub_tools: Vec<Arc<dyn Tool>> = tools::builtin()
         .into_iter()
         .filter(|t| !agent_read_only || t.kind() == ToolKind::Read)
-        .map(|t| Guarded::wrap(t, approver.clone()))
         .collect();
     // swarm: parallel multi-agent orchestration. Sub-agents are READ-ONLY (safe
     // to run concurrently - no write conflicts).
@@ -1398,13 +1549,14 @@ pub async fn build_kernel(
     // The main agent holds a stream of its own, so an endpoint serving N concurrent
     // requests wants N-1 agents. Default 2 rather than the endpoint's unknown ceiling.
     let agent_concurrency = cfg.defaults.agent_concurrency.unwrap_or(2).max(1);
+    let agent_slots = Arc::new(tokio::sync::Semaphore::new(agent_concurrency));
     reg.add_tool(Arc::new(Swarm {
         provider: provider.clone(),
         model: model.clone(),
         tools: swarm_tools,
         system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
         max_concurrent: agent_concurrency,
-        tasks: bg_tasks,
+        tasks: bg_tasks.clone(),
     }));
 
     reg.add_tool(Arc::new(Agent {
@@ -1419,6 +1571,10 @@ context in `task`."
         model: agent_model,
         tools: sub_tools,
         system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
+        tasks: bg_tasks.clone(),
+        slots: agent_slots.clone(),
+        approver: sub_approver,
+        may_go_auto: !agent_read_only,
     }));
 
     // Named, individually-configured sub-agents from `[agents.<name>]` - each a
@@ -1444,7 +1600,10 @@ context in `task`."
         let aapprover: Arc<dyn Approver> = match perm {
             "accept" | "accept_edits" | "auto" => Arc::new(AllowAll),
             "deny" => Arc::new(DenyAll),
-            _ => approver.clone(),
+            _ => Arc::new(AskingAs {
+                agent: aname.clone(),
+                inner: approver.clone(),
+            }),
         };
         let read_only = perm == "read_only"
             || matches!(acfg.tools.as_deref(), Some(t) if t.iter().any(|x| x == "read"));
@@ -1460,7 +1619,6 @@ context in `task`."
                     Some(list) => list.iter().any(|x| x == &t.spec().name),
                 }
             })
-            .map(|t| Guarded::wrap(t, aapprover.clone()))
             .collect();
         // Bind this agent's declared skills: append each resolved skill's instructions to
         // its system prompt, so the role always loads its domain skills (the oxio
@@ -1484,6 +1642,10 @@ context in `task`."
             model: amodel,
             tools: atools,
             system_prompt: asys,
+            tasks: bg_tasks.clone(),
+            slots: agent_slots.clone(),
+            approver: aapprover,
+            may_go_auto: perm == "prompt" && !read_only,
         }));
     }
 
@@ -1544,6 +1706,18 @@ context in `task`."
         reg.add_tool(Arc::new(lsp::LspTool { servers }));
     }
 
+    // `before_tool` hooks can refuse a call. They run inside the gate, so every path that
+    // can change something passes them: main, agents, MCP tools, Auto mode.
+    let blocking: Vec<String> = cfg
+        .hooks
+        .iter()
+        .filter(|h| h.on == "before_tool")
+        .map(|h| h.run.clone())
+        .collect();
+    if !blocking.is_empty() {
+        safety::set_call_check(Arc::new(BeforeToolHooks { runs: blocking }));
+    }
+
     // User shell hooks (observational) fired on lifecycle events.
     if !cfg.hooks.is_empty() {
         reg.add_observer(Arc::new(HookRunner {
@@ -1552,7 +1726,8 @@ context in `task`."
     }
 
     Ok((
-        Kernel::new(reg, model),
+        Kernel::new(reg, model)
+            .with_bare_mid_turn(cfg.defaults.mid_turn.as_deref() == Some("bare")),
         session,
         compactor,
         snapshots,
@@ -1560,10 +1735,63 @@ context in `task`."
             provider: swap,
             thinking,
             mcp_state,
+            tasks: bg_tasks,
             #[cfg(feature = "mcp")]
             mcp: mcp_conn,
         },
     ))
+}
+
+/// A sub-agent's approvals go to the user like main's, named so the user knows who asks.
+struct AskingAs {
+    agent: String,
+    inner: Arc<dyn Approver>,
+}
+
+#[async_trait]
+impl Approver for AskingAs {
+    async fn approve(&self, req: &ApprovalRequest) -> Decision {
+        let named = ApprovalRequest {
+            tool: req.tool.clone(),
+            summary: format!("{}: {}", self.agent, req.summary),
+            input: req.input.clone(),
+        };
+        self.inner.approve(&named).await
+    }
+    fn mode(&self) -> &'static str {
+        self.inner.mode()
+    }
+}
+
+/// The approval policy every front end shares. `[defaults] approval` (or `--approval`)
+/// decides, and `ask` is only used in `prompt` mode: the front end's own way of asking
+/// (terminal modal, panel card, stdin, bridge client).
+///
+/// `accept` starts in Auto and `prompt` in Manual. The returned flag switches between them
+/// at runtime (Shift+Tab, the panel's mode label). `deny` has no switch.
+pub fn approver_for(
+    cfg: &Config,
+    ask: Arc<dyn Approver>,
+) -> (
+    Arc<dyn Approver>,
+    Option<Arc<std::sync::atomic::AtomicBool>>,
+) {
+    match cfg.defaults.approval.as_str() {
+        "deny" => (Arc::new(DenyAll), None),
+        mode => {
+            let (approver, auto) = safety::Switchable::new(ask, mode == "accept");
+            (approver, Some(auto))
+        }
+    }
+}
+
+/// The approval mode a front end runs in, as reported to clients.
+pub fn approval_mode(cfg: &Config) -> &'static str {
+    match cfg.defaults.approval.as_str() {
+        "accept" => "accept",
+        "deny" => "deny",
+        _ => "prompt",
+    }
 }
 
 /// Interactive permission prompt. Asks on the terminal before a write/exec tool
@@ -1974,6 +2202,8 @@ async fn run_sub_kernel(
     ctx: Ctx,
     agent_name: &str,
 ) -> CoreResult<String> {
+    // The user's mid-turn messages are for the main agent, not a sub-agent.
+    let ctx = Ctx { inbox: None, ..ctx };
     let mut reg = Registry::new();
     reg.add_provider(provider);
     for t in tools {
@@ -2303,8 +2533,110 @@ pub struct Agent {
     description: String,
     provider: Arc<dyn Provider>,
     model: String,
+    /// Unguarded: each run wraps them with the approver that run gets.
     tools: Vec<Arc<dyn Tool>>,
     system_prompt: String,
+    tasks: Arc<tools::Tasks>,
+    /// Shared by every background agent: how many run at once (`agent_concurrency`).
+    slots: Arc<tokio::sync::Semaphore>,
+    /// How this agent's changes are approved unless main asks for an unattended run.
+    approver: Arc<dyn Approver>,
+    /// Whether main may ask for `approvals: "auto"`. Off for agents configured read-only,
+    /// deny or accept: config decides those.
+    may_go_auto: bool,
+}
+
+impl Agent {
+    fn guarded(&self, approver: &Arc<dyn Approver>) -> Vec<Arc<dyn Tool>> {
+        self.tools
+            .iter()
+            .map(|t| Guarded::wrap(t.clone(), approver.clone()))
+            .collect()
+    }
+
+    /// The approver for one run, and a line for main if its request was turned down.
+    /// Unattended in a Manual session asks the user once, up front, through the same card
+    /// as any change. In Auto there is nothing to ask.
+    async fn approver_for_run(&self, wants_auto: bool, task: &str) -> (Arc<dyn Approver>, String) {
+        if !wants_auto || !self.may_go_auto {
+            return (self.approver.clone(), String::new());
+        }
+        if self.approver.mode() == "auto" {
+            return (Arc::new(AllowAll), String::new());
+        }
+        let first: String = task
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(80)
+            .collect();
+        let req = ApprovalRequest {
+            tool: self.name.clone(),
+            summary: format!("run unattended, every change without asking, for \"{first}\""),
+            input: json!({ "task": task }),
+        };
+        match self.approver.approve(&req).await {
+            Decision::Once | Decision::Session | Decision::Always => {
+                (Arc::new(AllowAll), String::new())
+            }
+            Decision::Deny | Decision::Block => (
+                self.approver.clone(),
+                "The user did not allow an unattended run, so this agent's changes ask the user.\n\n"
+                    .to_string(),
+            ),
+        }
+    }
+
+    /// Runs the sub-agent as a task and returns at once. It gets its own stop control, so
+    /// ending or interrupting main's turn leaves it running. `task_stop` ends it.
+    fn start_in_background(
+        &self,
+        task: String,
+        tools: Vec<Arc<dyn Tool>>,
+        note: &str,
+        ctx: &Ctx,
+    ) -> ToolOutput {
+        let first: String = task
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(60)
+            .collect();
+        // Detached from main's turn: its own stop control, and no progress stream into the
+        // chat. The running row under the input shows it, the notice carries its result.
+        let own = Ctx {
+            cancel: tokio_util::sync::CancellationToken::new(),
+            deadline: None,
+            inbox: None,
+            progress: None,
+            ..ctx.clone()
+        };
+        let (provider, model, prompt, name, slots) = (
+            self.provider.clone(),
+            self.model.clone(),
+            self.system_prompt.clone(),
+            self.name.clone(),
+            self.slots.clone(),
+        );
+        let id = self
+            .tasks
+            .spawn_future(format!("{name}: {first}"), async move {
+                let _slot = slots.acquire_owned().await;
+                match run_sub_kernel(provider, model, tools, prompt, task, own, &name).await {
+                    Ok(text) => text,
+                    Err(e) => format!("the agent failed: {e}"),
+                }
+            });
+        ToolOutput::ok(format!(
+            "{note}{} started in the background as task {id}. Its result arrives later as a notice. \
+Do not poll it and do not guess what it found. Tell the user it is running, then carry on with \
+other work or the conversation. If it is no longer needed, was given the wrong task, or looks \
+stuck (`task_list` shows how long it has run), stop it with `task_stop` {id}.",
+            self.name
+        ))
+    }
 }
 
 #[async_trait]
@@ -2315,7 +2647,11 @@ impl Tool for Agent {
             description: self.description.clone(),
             input_schema: json!({
                 "type": "object",
-                "properties": { "task": { "type": "string", "description": "the self-contained subtask" } },
+                "properties": {
+                    "task": { "type": "string", "description": "the self-contained subtask" },
+                    "background": { "type": "boolean", "description": "run detached: returns at once with a task id, and the result arrives later as a notice. Use it when you have other work or the user to talk to meanwhile. Leave it off when you need the answer before you can continue." },
+                    "approvals": { "type": "string", "enum": ["ask", "auto"], "description": "ask (default): the agent's changes ask the user, like yours. auto: it runs without asking. Use auto only when the user asked for an unattended run. In Manual mode the user confirms auto once, before the agent starts." }
+                },
                 "required": ["task"]
             }),
         }
@@ -2328,10 +2664,19 @@ impl Tool for Agent {
             Some(t) => t.to_string(),
             None => return Ok(ToolOutput::error("agent: missing 'task'")),
         };
+        let wants_auto = input.get("approvals").and_then(|v| v.as_str()) == Some("auto");
+        let (approver, note) = self.approver_for_run(wants_auto, &task).await;
+        let tools = self.guarded(&approver);
+        // Nobody to deliver the result to (one-shot ends the process with the turn), so a
+        // background request runs in the foreground instead of being lost.
+        let background = input.get("background").and_then(|v| v.as_bool()) == Some(true);
+        if background && self.tasks.announces() {
+            return Ok(self.start_in_background(task, tools, &note, ctx));
+        }
         match run_sub_kernel(
             self.provider.clone(),
             self.model.clone(),
-            self.tools.clone(),
+            tools,
             self.system_prompt.clone(),
             task,
             ctx.clone(),
@@ -2339,8 +2684,8 @@ impl Tool for Agent {
         )
         .await
         {
-            Ok(text) => Ok(ToolOutput::ok(text)),
-            Err(e) => Ok(ToolOutput::error(format!("agent: {e}"))),
+            Ok(text) => Ok(ToolOutput::ok(format!("{note}{text}"))),
+            Err(e) => Ok(ToolOutput::error(format!("{note}agent: {e}"))),
         }
     }
 }
@@ -2348,6 +2693,261 @@ impl Tool for Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_agent(provider: Arc<dyn Provider>, tasks: Arc<tools::Tasks>) -> Agent {
+        Agent {
+            name: "agent_explore".into(),
+            description: String::new(),
+            provider,
+            model: "stub".into(),
+            tools: vec![Arc::new(oxio_core::testkit::EchoTool)],
+            system_prompt: String::new(),
+            tasks,
+            slots: Arc::new(tokio::sync::Semaphore::new(1)),
+            approver: Arc::new(AllowAll),
+            may_go_auto: true,
+        }
+    }
+
+    /// A write tool under the name the stub model calls, so the gate has something to ask about.
+    struct WritesSomething;
+    #[async_trait]
+    impl Tool for WritesSomething {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "echo".into(),
+                description: String::new(),
+                input_schema: json!({"type": "object"}),
+            }
+        }
+        fn kind(&self) -> ToolKind {
+            ToolKind::Write
+        }
+        async fn call(&self, _input: Value, _ctx: &Ctx) -> CoreResult<ToolOutput> {
+            Ok(ToolOutput::ok("wrote it"))
+        }
+    }
+
+    /// Answers every card the same way and remembers what it was shown.
+    struct Cards {
+        answer: Decision,
+        mode: &'static str,
+        shown: std::sync::Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl Approver for Cards {
+        async fn approve(&self, req: &ApprovalRequest) -> Decision {
+            self.shown.lock().unwrap().push(req.summary.clone());
+            self.answer
+        }
+        fn mode(&self) -> &'static str {
+            self.mode
+        }
+    }
+
+    async fn run_with(
+        answer: Decision,
+        mode: &'static str,
+        approvals: &str,
+    ) -> (String, Vec<String>) {
+        let cards = Arc::new(Cards {
+            answer,
+            mode,
+            shown: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut agent = test_agent(
+            Arc::new(oxio_core::testkit::StubProvider::new("echo")),
+            tools::Tasks::new(),
+        );
+        agent.tools = vec![Arc::new(WritesSomething)];
+        agent.approver = cards.clone();
+        let out = agent
+            .call(
+                json!({"task": "build it", "approvals": approvals}),
+                &Ctx::default(),
+            )
+            .await
+            .unwrap();
+        let shown = cards.shown.lock().unwrap().clone();
+        (out.content, shown)
+    }
+
+    #[tokio::test]
+    async fn main_picks_how_an_agent_is_approved() {
+        // Unattended, the user says yes once up front: no card for the write itself.
+        let (_, shown) = run_with(Decision::Once, "manual", "auto").await;
+        assert_eq!(shown.len(), 1);
+        assert!(shown[0].starts_with("run unattended"));
+
+        // Unattended, the user says no: the write asks as usual, and main is told why.
+        let (out, shown) = run_with(Decision::Deny, "manual", "auto").await;
+        assert_eq!(shown.len(), 2);
+        assert!(out.starts_with("The user did not allow an unattended run"));
+
+        // The default asks for each change and nothing up front.
+        let (_, shown) = run_with(Decision::Once, "manual", "ask").await;
+        assert_eq!(shown, ["echo"]);
+
+        // The session is already in Auto: nothing to ask.
+        let (_, shown) = run_with(Decision::Once, "auto", "auto").await;
+        assert!(shown.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_background_agent_returns_at_once_and_reports_when_done() {
+        let tasks = tools::Tasks::new();
+        let (tx, mut finished) = tokio::sync::mpsc::unbounded_channel();
+        tasks.on_finished(tx);
+        let stub = Arc::new(oxio_core::testkit::StubProvider::new("echo"));
+        let agent = test_agent(stub, tasks.clone());
+        let out = agent
+            .call(
+                json!({"task": "look around\nmore detail", "background": true}),
+                &Ctx::default(),
+            )
+            .await
+            .unwrap();
+        assert!(out.content.contains("started in the background as task 1"));
+        assert!(out.content.contains("task_stop"));
+        let done = tokio::time::timeout(std::time::Duration::from_secs(5), finished.recv())
+            .await
+            .expect("the agent finishes")
+            .unwrap();
+        assert_eq!(done.label, "agent_explore: look around");
+        assert_eq!(done.output, "done: tool result received");
+    }
+
+    #[tokio::test]
+    async fn a_stopped_background_agent_ends_without_a_notice() {
+        let tasks = tools::Tasks::new();
+        let (tx, mut finished) = tokio::sync::mpsc::unbounded_channel();
+        tasks.on_finished(tx);
+        let slow = Arc::new(oxio_core::testkit::SlowProvider {
+            delay: std::time::Duration::from_secs(30),
+        });
+        let agent = test_agent(slow, tasks.clone());
+        agent
+            .call(
+                json!({"task": "wrong job", "background": true}),
+                &Ctx::default(),
+            )
+            .await
+            .unwrap();
+        assert!(tasks.stop(1));
+        let after =
+            tokio::time::timeout(std::time::Duration::from_millis(300), finished.recv()).await;
+        assert!(after.is_err(), "a stopped task sends no notice");
+        assert!(!tasks.stop(99));
+    }
+
+    #[tokio::test]
+    async fn without_anyone_to_report_to_a_background_agent_runs_in_the_foreground() {
+        let stub = Arc::new(oxio_core::testkit::StubProvider::new("echo"));
+        let agent = test_agent(stub, tools::Tasks::new());
+        let out = agent
+            .call(json!({"task": "look", "background": true}), &Ctx::default())
+            .await
+            .unwrap();
+        assert_eq!(out.content, "done: tool result received");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_before_tool_hook_blocks_with_its_own_reason() {
+        let rule = "grep -q 'rm -rf' && { echo 'no recursive deletes on this machine' >&2; exit 2; } || exit 0";
+        let hooks = BeforeToolHooks {
+            runs: vec![rule.into()],
+        };
+        let check = |cmd: &str| {
+            let input = json!({ "command": cmd });
+            let hooks = &hooks;
+            async move { safety::CallCheck::check(hooks, "bash", &input).await }
+        };
+        assert_eq!(
+            check("rm -rf ~/work").await.as_deref(),
+            Some("no recursive deletes on this machine")
+        );
+        assert_eq!(check("cargo build").await, None);
+
+        let broken = BeforeToolHooks {
+            runs: vec!["exit 1".into()],
+        };
+        let why = safety::CallCheck::check(&broken, "bash", &json!({})).await;
+        assert!(
+            why.unwrap().contains("exited with"),
+            "a failing hook blocks"
+        );
+        let missing = BeforeToolHooks {
+            runs: vec!["/no/such/hook-script".into()],
+        };
+        assert!(safety::CallCheck::check(&missing, "bash", &json!({}))
+            .await
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn an_agent_asking_is_named_on_the_card() {
+        struct Seen(std::sync::Mutex<String>);
+        #[async_trait]
+        impl Approver for Seen {
+            async fn approve(&self, req: &ApprovalRequest) -> Decision {
+                *self.0.lock().unwrap() = req.summary.clone();
+                Decision::Once
+            }
+        }
+        let seen = Arc::new(Seen(std::sync::Mutex::new(String::new())));
+        let asking = AskingAs {
+            agent: "explore".into(),
+            inner: seen.clone(),
+        };
+        let req = ApprovalRequest {
+            tool: "write_file".into(),
+            summary: "Write hello.txt".into(),
+            input: json!({}),
+        };
+        assert_eq!(asking.approve(&req).await, Decision::Once);
+        assert_eq!(*seen.0.lock().unwrap(), "explore: Write hello.txt");
+    }
+
+    #[tokio::test]
+    async fn every_front_end_gets_the_configured_approval_mode() {
+        struct Asks;
+        #[async_trait]
+        impl Approver for Asks {
+            async fn approve(&self, _req: &ApprovalRequest) -> Decision {
+                Decision::Deny
+            }
+        }
+        let req = ApprovalRequest {
+            tool: "write_file".into(),
+            summary: "Write hello.txt".into(),
+            input: json!({}),
+        };
+        let mut cfg = Config::seed_local();
+        for (mode, expect, reported) in [
+            ("", Decision::Deny, "prompt"),
+            ("prompt", Decision::Deny, "prompt"),
+            ("accept", Decision::Session, "accept"),
+            ("deny", Decision::Block, "deny"),
+        ] {
+            cfg.defaults.approval = mode.into();
+            let got = approver_for(&cfg, Arc::new(Asks)).0.approve(&req).await;
+            assert_eq!(got, expect, "mode {mode:?}");
+            assert_eq!(approval_mode(&cfg), reported);
+        }
+
+        cfg.defaults.approval = "prompt".into();
+        let (approver, auto) = approver_for(&cfg, Arc::new(Asks));
+        let auto = auto.expect("prompt mode can switch");
+        assert_eq!(approver.mode(), "manual");
+        auto.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(approver.mode(), "auto");
+        assert_eq!(approver.approve(&req).await, Decision::Session);
+        auto.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(approver.approve(&req).await, Decision::Deny);
+        cfg.defaults.approval = "deny".into();
+        assert!(approver_for(&cfg, Arc::new(Asks)).1.is_none());
+    }
 
     #[test]
     fn default_agents_are_named_read_only_specialists() {
@@ -2957,7 +3557,7 @@ pub async fn run_turn_in_session(
     prompt: &str,
 ) -> anyhow::Result<String> {
     let (kernel, store, _compactor, _snapshots, _ctl) =
-        build_kernel(cfg, approver, None, None).await?;
+        build_kernel(cfg, approver_for(cfg, approver).0, None, None).await?;
     // Load the prior turns so the model has the conversation, then point the
     // store at the same file so the new turns land in it.
     store.continue_from(session_path);
@@ -2969,9 +3569,26 @@ pub async fn run_turn_in_session(
     Ok(outcome.text)
 }
 
-pub async fn run_once(cfg: &Config, prompt: &str) -> anyhow::Result<()> {
-    let (kernel, _session, _compactor, _snapshots, _ctl) =
-        build_kernel(cfg, Arc::new(StdinApprover), None, None).await?;
+pub async fn run_once(
+    cfg: &Config,
+    prompt: &str,
+    continue_session: bool,
+    resume: Option<String>,
+) -> anyhow::Result<()> {
+    if resume.as_deref() == Some("") {
+        anyhow::bail!(
+            "with a prompt, --resume needs a session id: oxio --resume <id> \"...\". \
+--continue picks up the latest session"
+        );
+    }
+    let (kernel, session, _compactor, _snapshots, _ctl) = build_kernel(
+        cfg,
+        approver_for(cfg, Arc::new(StdinApprover)).0,
+        None,
+        None,
+    )
+    .await?;
+    apply_resume(&session, continue_session, &resume).map_err(|e| anyhow::anyhow!(e))?;
     let ctx = Ctx::default();
     kernel.run_turn(prompt, &ctx, &StdoutSink).await?;
     println!();
@@ -3471,9 +4088,16 @@ pub async fn repl(
 ) -> anyhow::Result<()> {
     use reedline::{DefaultPrompt, DefaultPromptSegment, Reedline, Signal};
 
-    let (kernel, session, compactor, snapshots, _ctl) =
-        build_kernel(cfg, Arc::new(StdinApprover), None, None).await?;
-    apply_resume(&session, continue_session, &resume);
+    let (kernel, session, compactor, snapshots, _ctl) = build_kernel(
+        cfg,
+        approver_for(cfg, Arc::new(StdinApprover)).0,
+        None,
+        None,
+    )
+    .await?;
+    if let Err(e) = apply_resume(&session, continue_session, &resume) {
+        eprintln!("{e}");
+    }
     let resumed = session.len();
     let (pname, pc) = cfg.primary().ok_or_else(|| {
         anyhow::anyhow!("no primary provider configured - see `oxio config show`")

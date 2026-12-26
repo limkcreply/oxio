@@ -13,7 +13,8 @@
 //!   (`max_tool_iterations`). The repeat threshold is labeled below.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
 use oxio_core::{
@@ -85,6 +86,68 @@ impl Approver for DenyAll {
     }
 }
 
+/// A rule every call of a tool that can change things passes first, whatever the approval
+/// mode: Auto, `accept`, and agents running unattended included. `Some` blocks the call
+/// with that reason. oxio sets it once at startup from the user's `before_tool` hooks.
+#[async_trait]
+pub trait CallCheck: Send + Sync {
+    async fn check(&self, tool: &str, input: &Value) -> Option<String>;
+}
+
+static CALL_CHECK: OnceLock<Arc<dyn CallCheck>> = OnceLock::new();
+
+/// Install the check. Only the first call takes effect.
+pub fn set_call_check(check: Arc<dyn CallCheck>) {
+    let _ = CALL_CHECK.set(check);
+}
+
+fn blocked_message(why: &str) -> String {
+    format!(
+        "Blocked by the user's before_tool hook: {why}\nThis is a standing rule of the user's. \
+Do not try another way to do the same thing. Tell the user what was blocked and why."
+    )
+}
+
+/// Manual or Auto, switchable while a session runs. Auto allows every call. Manual hands
+/// the call to `ask`, the front end's own way of asking. Read at every call, so a switch
+/// applies from the very next action, mid-turn included, and to sub-agents sharing it.
+pub struct Switchable {
+    auto: Arc<AtomicBool>,
+    ask: Arc<dyn Approver>,
+}
+
+impl Switchable {
+    /// The approver, and the flag a front end flips (`true` = Auto).
+    pub fn new(ask: Arc<dyn Approver>, auto: bool) -> (Arc<Self>, Arc<AtomicBool>) {
+        let flag = Arc::new(AtomicBool::new(auto));
+        (
+            Arc::new(Switchable {
+                auto: flag.clone(),
+                ask,
+            }),
+            flag,
+        )
+    }
+}
+
+#[async_trait]
+impl Approver for Switchable {
+    async fn approve(&self, req: &ApprovalRequest) -> Decision {
+        if self.auto.load(Ordering::SeqCst) {
+            Decision::Session
+        } else {
+            self.ask.approve(req).await
+        }
+    }
+    fn mode(&self) -> &'static str {
+        if self.auto.load(Ordering::SeqCst) {
+            "auto"
+        } else {
+            "manual"
+        }
+    }
+}
+
 /// Non-interactive allow-all - for tests and an explicit `--yes` policy only.
 /// NOT a production default.
 pub struct AllowAll;
@@ -153,6 +216,12 @@ impl Tool for Guarded {
         self.inner.needs_approval(input)
     }
     async fn call(&self, input: Value, ctx: &Ctx) -> Result<ToolOutput> {
+        // Before anything else, also before calls that need no approval, and in every mode.
+        if let Some(check) = CALL_CHECK.get() {
+            if let Some(why) = check.check(&self.inner.spec().name, &input).await {
+                return Ok(ToolOutput::error(blocked_message(&why)));
+            }
+        }
         if !self.inner.needs_approval(&input) {
             return self.inner.call(input, ctx).await;
         }
@@ -429,6 +498,29 @@ mod tests {
     use oxio_core::{Message, ToolCall, ToolKind, TurnState};
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Blocks only a tool named `forbidden`, so other tests in this process are unaffected
+    /// by the check being global.
+    struct BlocksForbidden;
+    #[async_trait]
+    impl CallCheck for BlocksForbidden {
+        async fn check(&self, tool: &str, _input: &Value) -> Option<String> {
+            (tool == "forbidden").then(|| "not on this machine".to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_call_check_blocks_even_when_everything_is_allowed() {
+        set_call_check(Arc::new(BlocksForbidden));
+        let tool = DummyTool::new("forbidden", ToolKind::Write);
+        let gated = Guarded::wrap(tool.clone(), Arc::new(AllowAll));
+        let out = gated.call(json!({}), &Ctx::default()).await.unwrap();
+        assert!(out.is_error);
+        assert!(out
+            .content
+            .contains("Blocked by the user's before_tool hook: not on this machine"));
+        assert_eq!(tool.runs.load(Ordering::SeqCst), 0, "the tool never ran");
+    }
 
     // --- test doubles ---
 

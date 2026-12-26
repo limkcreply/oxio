@@ -233,6 +233,9 @@ class ChatProvider {
       case "dropBytes":
         this.saveDropped(String(m.name || "attachment"), String(m.data || ""));
         break;
+      case "steer":
+        this.send({ type: "prompt", text: String(m.text || ""), steer: true });
+        break;
       case "approve":
         this.post({ type: "decided", id: m.id, decision: m.decision });
         this.send({ type: "approve", id: m.id, decision: m.decision });
@@ -240,6 +243,12 @@ class ChatProvider {
       case "answer":
         this.post({ type: "answered", id: m.id, text: m.text });
         this.send({ type: "answer", id: m.id, text: m.text });
+        break;
+      case "setMode":
+        this.send({ type: "mode", mode: m.mode === "auto" ? "auto" : "manual" });
+        break;
+      case "stopTask":
+        this.send({ type: "stop", id: Number(m.id) });
         break;
       case "cancel":
         this.send({ type: "cancel" });
@@ -329,7 +338,8 @@ class ChatProvider {
       <button id="send" class="send" type="submit" title="Send" aria-label="Send"></button>
     </div>
   </div>
-  <div id="status-line"><span id="status"></span><span id="version">${version}</span><span id="model" hidden></span></div>
+  <div id="tasks"></div>
+  <div id="status-line"><span id="status"></span><span class="mid"><button id="mode" type="button" hidden></button><span id="version">${version}</span></span><span id="model" hidden></span></div>
 </form>
 <script nonce="${nonce}" src="${js}"></script>
 </body>

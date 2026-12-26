@@ -22,9 +22,10 @@ Never in `config.toml`. A provider's API key is read from `OXIO_<PROVIDER>_API_K
 | `fallback` | providers tried in order when the primary fails |
 | `profile` | active profile |
 | `approval` | `prompt` (default), `accept`, `deny`: see permissions |
+| `mid_turn` | `wrap` (default) or `bare`: how a message sent during a turn reaches the model, see stream-json |
 | `agent_provider` | provider for sub-agents (default: primary) |
 | `agent_tools` | `all` (default) or `read` for sub-agents |
-| `agent_concurrency` | how many sub-agents `swarm` runs at once |
+| `agent_concurrency` | how many sub-agents run at once, for `swarm` and for background agents (default 2) |
 | `vision_provider` | provider for images (default: primary) |
 | `auto_memory` | extract memory from a session on exit (default false) |
 | `tool_hints` | append a usage hint to a tool's error output (default true) |
@@ -64,6 +65,7 @@ auth = "none"
 | `[skills.<name>]` | `description`, `instructions`; see skills |
 | `[lsp.<ext>]` | `command`, `args`: language server for that file extension |
 | `[[hooks]]` | `on` (`pre_turn`, `post_turn`, `pre_model`, `post_model`, `pre_tool`, `post_tool`, `on_error`), `run` (shell command; env `OXIO_HOOK_EVENT`, `OXIO_MODEL`) |
+| `[[hooks]]` with `on = "before_tool"` | can refuse a call before it runs, in every approval mode: see permissions |
 | `[pricing.<key>]` | USD per 1M tokens: `input`, `output`, `cached_input`, `cache_write`, `long_*`; `<key>` matches a substring of the model name |
 | `[hints]` | `<tool> = "text"`: overrides that tool's error hint |
 | `statusline` | template with `{time} {model} {provider} {profile} {cwd} {ctx_pct} {ctx_bar} {in} {out} {cost} {cost_label}` |

@@ -2,12 +2,25 @@
 //! every provider call, tool call, and the turn itself, so any in-flight work is
 //! interruptible and time-bounded. Part of the frozen contract.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
 use crate::StreamSink;
+
+/// Something that reached a running turn from outside it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Inbound {
+    /// Typed by the user. The kernel wraps it so the model knows it arrived mid-turn.
+    User(String),
+    /// From oxio itself, such as a background task finishing. Inserted as written, so the
+    /// text has to say where it came from.
+    Notice(String),
+}
+
+/// What waits for a running turn's next step.
+pub type Inbox = Arc<Mutex<Vec<Inbound>>>;
 
 /// Control context passed to providers, tools, and `run_turn`.
 #[derive(Clone)]
@@ -25,6 +38,9 @@ pub struct Ctx {
     /// forwarding (headless, one-shot, tests). Additive per-call field, same class
     /// as `deadline`/`cwd`; consumers that don't set it are unaffected.
     pub progress: Option<Arc<dyn StreamSink>>,
+    /// The kernel moves anything here into the conversation at the next step. A sub-agent's
+    /// context must leave this `None`, or the sub-agent takes the user's message.
+    pub inbox: Option<Inbox>,
 }
 
 impl Default for Ctx {
@@ -34,6 +50,7 @@ impl Default for Ctx {
             deadline: None,
             cwd: None,
             progress: None,
+            inbox: None,
         }
     }
 }
@@ -55,6 +72,7 @@ impl Ctx {
             deadline: Some(deadline),
             cwd: self.cwd.clone(),
             progress: self.progress.clone(),
+            inbox: self.inbox.clone(),
         }
     }
 
@@ -66,6 +84,15 @@ impl Ctx {
             deadline: self.deadline,
             cwd: self.cwd.clone(),
             progress: Some(progress),
+            inbox: self.inbox.clone(),
+        }
+    }
+
+    /// A child context that can receive the user's mid-turn messages.
+    pub fn with_inbox(&self, inbox: Inbox) -> Self {
+        Ctx {
+            inbox: Some(inbox),
+            ..self.clone()
         }
     }
 }
