@@ -15,7 +15,7 @@ pub mod registry;
 pub mod traits;
 pub mod types;
 
-pub use ctx::Ctx;
+pub use ctx::{Ctx, Inbound, Inbox};
 pub use kernel::{Hook, Kernel, Outcome, TurnState};
 pub use registry::{Registry, SharedTools, UnknownToolHint};
 pub use traits::{Module, NullSink, Observer, Provider, StreamSink, Tool, ToolKind, Transformer};

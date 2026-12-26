@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 
-use crate::ctx::Ctx;
+use crate::ctx::{Ctx, Inbound};
 use crate::registry::Registry;
 use crate::traits::{Provider, StreamSink};
 use crate::types::{
@@ -89,6 +89,7 @@ pub struct Kernel {
     registry: Registry,
     model: String,
     max_tool_iterations: usize,
+    bare_mid_turn: bool,
 }
 
 impl Kernel {
@@ -97,7 +98,15 @@ impl Kernel {
             registry,
             model: model.into(),
             max_tool_iterations: 16,
+            bare_mid_turn: false,
         }
+    }
+
+    /// Deliver the user's mid-turn messages exactly as typed, without the note saying they
+    /// arrived mid-turn. Used to measure how a model handles them on its own.
+    pub fn with_bare_mid_turn(mut self, bare: bool) -> Self {
+        self.bare_mid_turn = bare;
+        self
     }
 
     fn tool_specs(&self) -> Vec<ToolSpec> {
@@ -196,6 +205,26 @@ impl Kernel {
                 state.last_error = Some("cancelled".into());
                 self.at(Hook::OnError, &mut state, sink).await?;
                 return Err(OxioError::Cancelled);
+            }
+
+            if let Some(inbox) = &ctx.inbox {
+                let arrived = std::mem::take(&mut *inbox.lock().unwrap());
+                for item in arrived {
+                    match item {
+                        Inbound::User(text) => {
+                            let body = if self.bare_mid_turn {
+                                text.clone()
+                            } else {
+                                mid_turn_message(&text)
+                            };
+                            state.messages.push(Message::text(Role::User, body));
+                            sink.send(StreamEvent::UserMessageArrived(text)).await;
+                        }
+                        Inbound::Notice(text) => {
+                            state.messages.push(Message::text(Role::User, text));
+                        }
+                    }
+                }
             }
 
             // Tools can appear mid-turn (an MCP server finishing its connect).
@@ -315,6 +344,14 @@ impl Kernel {
             messages: state.messages,
         })
     }
+}
+
+/// How a message the user sent mid-turn reads to the model.
+pub fn mid_turn_message(text: &str) -> String {
+    format!(
+        "The user sent a new message while you were working:\n{text}\n\n\
+Address the message above as you continue this turn."
+    )
 }
 
 /// Enforce cancellation and an optional deadline around a future. Cancellation

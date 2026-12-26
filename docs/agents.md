@@ -48,3 +48,24 @@ The body is the agent's system prompt. `Read`, `Glob`, `Grep`, `Write`, `Edit`, 
 ## Check
 
 `oxio doctor` lists every agent with its skills, tools and permission, or the dirs it searched when none are found.
+
+## Background
+
+The model can run any agent in the background (`background: true`). It returns at once with a task number, the main agent keeps working and talking with you, and the agent's result reaches the main agent as a notice when it ends. A result longer than the notice is saved to a file the notice names.
+
+- Running agents are listed under the input box with how long they have run.
+- Stop one with `/stop <task>` in the terminal UI, the Stop button in VS Code, or let the main agent stop it with `task_stop`.
+- At most `agent_concurrency` agents run at once. Others wait their turn.
+- A one-shot run (`oxio "prompt"`) ends with its turn, so there it runs the agent in the foreground.
+- Messages you send while the main agent works go to the main agent, never to a running agent.
+
+## Approvals
+
+When the main agent starts an agent it picks how that agent's changes are approved (`approvals`). Tell the main agent which you want.
+
+| `approvals` | What happens |
+|---|---|
+| `ask` (default) | each change the agent wants to make shows you a card, named after the agent, for example `explore: Write hello.txt` |
+| `auto` | the agent runs unattended. In Manual mode you confirm that once, before it starts. In Auto mode there is nothing to confirm |
+
+If you decline the unattended run, the agent still runs and its changes ask you. An agent configured with `permission = "read_only"`, `"deny"` or `"accept"` keeps that setting whatever the main agent asks. `before_tool` hooks (see permissions) apply to every agent in every mode.

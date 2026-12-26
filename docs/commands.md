@@ -29,6 +29,8 @@
 | `/remember <fact>` | save to project memory; `/remember global <fact>` for all projects |
 | `/compact` | summarize the session to free context |
 | `/undo` | revert the last file write a tool made |
+| `/stop <task>` | stop a background task or agent, by the number shown under the input |
+| Shift+Tab | switch between Manual and Auto approval, see permissions |
 | `/open [title]` | reopen the last rendered page |
 | `/suggest` | toggle next-prompt suggestions (Tab accepts) |
 | `/imageQ low\|medium\|high` | generated-image quality |

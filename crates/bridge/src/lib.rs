@@ -755,6 +755,7 @@ impl<S: StreamSink> StreamSink for BridgeSink<S> {
             StreamEvent::TextDelta(t) => self.bridge.publish("text", &json_str(t)),
             StreamEvent::ThinkingDelta(t) => self.bridge.publish("thinking", &json_str(t)),
             StreamEvent::Notice { text, .. } => self.bridge.publish("notice", &json_str(text)),
+            StreamEvent::UserMessageArrived(t) => self.bridge.publish("user", &json_str(t)),
             // The agent name travels as its own field so a client can group the panes.
             StreamEvent::AgentActivity { agent, text, .. } => self.bridge.publish(
                 "agent",

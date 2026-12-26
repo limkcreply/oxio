@@ -13,6 +13,8 @@ const ctxChip = document.getElementById("ctx");
 const running = document.getElementById("running");
 const runningLabel = document.getElementById("running-label");
 const runningTime = document.getElementById("running-time");
+const tasksEl = document.getElementById("tasks");
+const modeEl = document.getElementById("mode");
 const queueEl = document.getElementById("queue");
 
 const ICON_SEND =
@@ -292,6 +294,50 @@ function setRunning(label) {
   }
 }
 
+// Manual: changes ask first, reads run. Auto: everything runs. "deny" has no switch.
+let mode = null;
+
+function renderMode() {
+  modeEl.hidden = mode !== "manual" && mode !== "auto";
+  modeEl.textContent = mode === "auto" ? "Auto" : "Manual";
+  modeEl.classList.toggle("auto", mode === "auto");
+  modeEl.title =
+    mode === "auto"
+      ? "Auto: everything runs without asking. Click or Shift+Tab for Manual"
+      : "Manual: changes ask first, reads run. Click or Shift+Tab for Auto";
+}
+
+function toggleMode() {
+  if (mode === "manual" || mode === "auto") {
+    vscode.postMessage({ type: "setMode", mode: mode === "auto" ? "manual" : "auto" });
+  }
+}
+
+modeEl.addEventListener("click", toggleMode);
+
+// Background tasks still running, shown under the input box until they end.
+let tasks = [];
+
+function renderTasks() {
+  tasksEl.textContent = "";
+  for (const t of tasks) {
+    const row = el("div", "task");
+    row.appendChild(el("span", "task-dot"));
+    row.appendChild(el("span", "task-label", t.label));
+    row.appendChild(el("span", "task-time", secs(Date.now() - t.since)));
+    const stop = el("button", "task-stop", "Stop");
+    stop.type = "button";
+    stop.title = `Stop task ${t.id}`;
+    stop.addEventListener("click", () => vscode.postMessage({ type: "stopTask", id: t.id }));
+    row.appendChild(stop);
+    tasksEl.appendChild(row);
+  }
+}
+
+setInterval(() => {
+  if (tasks.length) renderTasks();
+}, 1000);
+
 function tick() {
   const elapsed = busy && turnStart ? secs(Date.now() - turnStart) : "";
   runningTime.textContent = elapsed ? ` · ${elapsed}` : "";
@@ -304,7 +350,7 @@ function setBusy(b, at) {
   send.title = b ? "Stop" : "Send";
   send.setAttribute("aria-label", send.title);
   send.classList.toggle("stop", b);
-  input.placeholder = b ? "Queue another message…" : "Ask oxio…";
+  input.placeholder = b ? "Message oxio while it works…" : "Ask oxio…";
   clearInterval(timer);
   timer = null;
   if (b) {
@@ -321,35 +367,28 @@ function setBusy(b, at) {
 function updateStatus() {
   modelChip.hidden = !model;
   modelChip.textContent = model;
+  modelChip.title = model;
   const parts = [];
   if (busy && turnStart) parts.push(`⏱ ${secs(Date.now() - turnStart)}`);
   if (tokens.input || tokens.output) parts.push(`↑${tokens.input} ↓${tokens.output} tokens`);
   statusEl.textContent = parts.join(" · ");
 }
 
+// Sent to the running turn, shown here until oxio reports the model has it.
 function renderQueue() {
   queueEl.textContent = "";
-  queued.forEach((text, i) => {
+  for (const text of queued) {
     const row = el("div", "queued");
-    row.appendChild(el("span", "queued-label", "Queued"));
+    row.appendChild(el("span", "queued-label", "Next step"));
     row.appendChild(el("span", "queued-text", text));
-    const x = el("button", "queued-x", "×");
-    x.title = "Remove from queue";
-    x.type = "button";
-    x.addEventListener("click", () => {
-      queued.splice(i, 1);
-      renderQueue();
-    });
-    row.appendChild(x);
     queueEl.appendChild(row);
-  });
+  }
 }
 
-function sendNextQueued() {
-  if (busy || replaying || !queued.length) return;
-  const text = queued.shift();
+function steer(text) {
+  queued.push(text);
   renderQueue();
-  vscode.postMessage({ type: "prompt", text });
+  vscode.postMessage({ type: "steer", text });
 }
 
 function onContext(m) {
@@ -471,8 +510,7 @@ function onApproval(m) {
   instead.placeholder = "Tell oxio what to do instead, then Enter";
   instead.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && instead.value.trim()) {
-      queued.unshift(instead.value.trim());
-      renderQueue();
+      steer(instead.value.trim());
       decide("deny");
     } else if (e.key === "Escape") {
       card.focus();
@@ -545,12 +583,24 @@ function handle(m) {
   switch (m.type) {
     case "ready":
       model = m.model || m.provider;
+      mode = m.mode || null;
+      renderMode();
       updateStatus();
+      break;
+    case "mode":
+      mode = m.mode;
+      renderMode();
       break;
     case "context":
       onContext(m);
       break;
-    case "user": {
+    case "user":
+    case "user_arrived": {
+      if (m.type === "user_arrived") {
+        const i = queued.indexOf(m.text);
+        queued.splice(i < 0 ? 0 : i, 1);
+        renderQueue();
+      }
       endSteps();
       dayDivider(m.at);
       turnAnswer = [];
@@ -562,9 +612,21 @@ function handle(m) {
       if (m.chip) node.appendChild(el("div", "chip", m.chip));
       wrap.appendChild(node);
       add(wrap);
-      setBusy(true, m.at);
+      // A message joining a running turn keeps that turn's clock.
+      if (m.type === "user" || !busy) setBusy(true, m.at);
       break;
     }
+    case "tasks":
+      tasks = (m.running || []).map((t) => ({ id: t.id, label: t.label, since: (m.at || Date.now()) - t.secs * 1000 }));
+      renderTasks();
+      break;
+    case "task_done":
+      endSteps();
+      dayDivider(m.at);
+      add(el("div", "item note task-done", m.line));
+      // A task finishing while idle starts a turn. During one it joins at the next step.
+      if (!busy) setBusy(true, m.at);
+      break;
     case "text":
       if (!prose) {
         endSteps();
@@ -639,7 +701,6 @@ function handle(m) {
       if (m.error) note(m.error, "fail");
       pendingApproval = null;
       setBusy(false);
-      sendNextQueued();
       break;
     }
     case "error":
@@ -656,6 +717,8 @@ function handle(m) {
       lastDay = "";
       turnAnswer = [];
       queued = [];
+      tasks = [];
+      renderTasks();
       pendingApproval = null;
       renderQueue();
       setBusy(false);
@@ -685,8 +748,7 @@ function submitInput() {
   input.value = "";
   grow();
   if (busy) {
-    queued.push(text);
-    renderQueue();
+    steer(text);
   } else {
     vscode.postMessage({ type: "prompt", text });
   }
@@ -701,6 +763,11 @@ document.getElementById("composer").addEventListener("submit", (e) => {
 input.addEventListener("input", grow);
 
 input.addEventListener("keydown", (e) => {
+  if (e.key === "Tab" && e.shiftKey) {
+    e.preventDefault();
+    toggleMode();
+    return;
+  }
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
     submitInput();
