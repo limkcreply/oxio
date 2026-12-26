@@ -370,8 +370,7 @@ pre:hover .code-copy {
   word-break: break-word;
 }
 
-.stamp,
-.prose[data-stamp]::before {
+.stamp {
   display: block;
   font-size: 0.8em;
   color: var(--vscode-descriptionForeground);
@@ -380,11 +379,6 @@ pre:hover .code-copy {
 .user-wrap .stamp {
   margin-bottom: 4px;
   text-align: center;
-}
-
-.prose[data-stamp]::before {
-  content: attr(data-stamp);
-  margin-bottom: 2px;
 }
 
 .option {
@@ -745,4 +739,68 @@ button.secondary:hover {
 
 #status {
   grid-column: 1;
+}
+
+#attachments:empty {
+  display: none;
+}
+
+#attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 10px 0;
+}
+
+.attachment {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 4px 2px 8px;
+  border-radius: 6px;
+  font-size: 0.85em;
+  border: 1px solid var(--vscode-widget-border, transparent);
+  background: var(--vscode-editor-background);
+}
+
+.attachment-name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.attachment-x {
+  padding: 0 4px;
+  color: var(--vscode-descriptionForeground);
+  background: transparent;
+}
+
+.attachment-note {
+  flex-basis: 100%;
+  font-size: 11px;
+  color: var(--vscode-errorForeground);
+}
+
+.icon-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 6px;
+  color: var(--vscode-descriptionForeground);
+  background: transparent;
+}
+
+.icon-btn:hover {
+  color: var(--vscode-foreground);
+  background: var(--vscode-toolbar-hoverBackground, transparent);
+}
+
+body.dragging .box {
+  border-color: var(--oxio-mark);
+  box-shadow: 0 0 0 1px var(--oxio-mark);
 }

@@ -33,6 +33,7 @@ use tokio_util::sync::CancellationToken;
 
 use oxio_core::{Ctx, Kernel, NoticeLevel, StreamEvent, StreamSink};
 
+use crate::intake::{check, inject_file, Kind, IMAGE_EXTS};
 use crate::{IMAGE_MARKER_CLOSE, IMAGE_MARKER_OPEN};
 use config::{Config, RateCfg};
 use safety::{AllowAll, ApprovalRequest, Approver, Decision, DenyAll, SnapshotStore};
@@ -314,10 +315,6 @@ fn set_terminal_title(title: &str) {
     let _ = out.flush();
 }
 
-/// Image extensions oxio recognizes when a file is dropped/pasted into the
-/// composer. Matches the wire adapters' supported media types.
-const IMAGE_EXTS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
-
 /// A paste at/above either bound collapses to a `[pasted #N +M lines]` chip; below it the text
 /// inserts inline.
 const PASTE_COLLAPSE_LINES: usize = 20;
@@ -553,47 +550,17 @@ fn dropped_image_path(pasted: &str) -> Option<String> {
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .is_some_and(|e| IMAGE_EXTS.contains(&e.as_str()));
-    if is_image && path.is_file() {
-        Some(candidate)
-    } else {
-        None
-    }
+    (is_image && matches!(check(path), Ok(Kind::Image))).then_some(candidate)
 }
 
-/// Below this, a shared file's full content is inlined directly (convenient one-shot).
-/// Above it, we present a MANIFEST instead and let the AI read what it needs - you can't
-/// dump a 100MB workbook/pdf into the turn and hope the model digests it.
-const INTAKE_MAX_BYTES: usize = 32 * 1024;
-
-/// Build the turn text for a proactively-read file. Small file → inline the whole thing.
-/// Large file → a MANIFEST: its structure (spreadsheet sheet list, or line/size counts),
-/// a short head preview, and how to read specific parts with `read_file`. The AI then
-/// chooses what to pull, instead of drowning in (or truncating) a huge dump.
-fn inject_file(path: &str, content: &str, user_msg: &str) -> String {
-    if content.len() <= INTAKE_MAX_BYTES {
-        return format!(
-            "The user shared the file {path}. Its contents:\n\n{content}\n\n---\n\nUser message: {user_msg}"
-        );
+/// Why a dropped file can't be attached, or `None` if it can (or isn't a file at all).
+fn dropped_refusal(pasted: &str) -> Option<String> {
+    let candidate = parse_dropped_path(pasted)?;
+    let path = std::path::Path::new(&candidate);
+    if !path.is_file() {
+        return None;
     }
-    let lines = content.lines().count();
-    let kb = content.len() / 1024;
-    // Spreadsheet structure lines (`# Workbook:` / `# Sheet: X (N rows)`) if present.
-    let structure: Vec<&str> = content
-        .lines()
-        .filter(|l| l.starts_with("# Workbook:") || l.starts_with("# Sheet:"))
-        .collect();
-    let structure_block = if structure.is_empty() {
-        String::new()
-    } else {
-        format!("Structure:\n{}\n\n", structure.join("\n"))
-    };
-    let head: String = content.lines().take(30).collect::<Vec<_>>().join("\n");
-    format!(
-        "The user shared {path} - it is large ({lines} lines, ~{kb} KB), so it is NOT inlined \
-in full.\n\n{structure_block}First 30 lines:\n\n{head}\n\n[Read specific parts with read_file \
-on {path}: use `offset`/`limit` for a line range, or `sheet=\"<name>\"` for one spreadsheet \
-sheet.]\n\n---\n\nUser message: {user_msg}"
-    )
+    check(path).err()
 }
 
 /// Compact text of the last few user/assistant turns, fed to the ghost-suggestion model.
@@ -1662,17 +1629,19 @@ async fn event_loop(
         if let Some(fpath) = parse_dropped_path(&text) {
             let p = std::path::Path::new(&fpath);
             if p.is_file() {
-                let is_img = p
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.to_ascii_lowercase())
-                    .is_some_and(|e| IMAGE_EXTS.contains(&e.as_str()));
-                if is_img {
-                    if !images.contains(&fpath) {
-                        images.push(fpath.clone());
+                match check(p) {
+                    Err(why) => {
+                        app.push(format!("  ⎿ {why}"), App::dim());
+                        turn_text = format!(
+                            "The user tried to attach a file, but it is NOT included:\n{why}\n\n---\n\nUser message: {turn_text}"
+                        );
                     }
-                } else if let Some(kind) = tools::docs::DocKind::from_path(p) {
-                    match tools::docs::extract(p, kind) {
+                    Ok(Kind::Image) => {
+                        if !images.contains(&fpath) {
+                            images.push(fpath.clone());
+                        }
+                    }
+                    Ok(Kind::Document(kind)) => match tools::docs::extract(p, kind) {
                         Ok(ex) if ex.scanned_pdf => {
                             app.push(
                                 format!("  ⎿ {fpath} is a scanned PDF (no text layer) - needs a vision model"),
@@ -1686,23 +1655,16 @@ async fn event_loop(
                         Err(e) => {
                             app.push(format!("  ⎿ could not read {fpath}: {e}"), App::dim());
                         }
-                    }
-                } else {
-                    // Any other file is plain text (csv, txt, md, json, code) - read and inject
-                    // it too, so a dropped text file is acted on, not left for the model to
-                    // refuse. Non-UTF-8 (a binary we don't extract) is left to the model.
-                    match std::fs::read_to_string(p) {
+                    },
+                    Ok(Kind::Text) => match std::fs::read_to_string(p) {
                         Ok(content) => {
                             turn_text = inject_file(&fpath, &content, &text);
                             app.push(format!("  ⎿ read {fpath}"), App::dim());
                         }
                         Err(_) => {
-                            app.push(
-                                format!("  ⎿ {fpath} isn't UTF-8 text - leaving it for the model"),
-                                App::dim(),
-                            );
+                            app.push(format!("  ⎿ {fpath} isn't UTF-8 text"), App::dim());
                         }
-                    }
+                    },
                 }
             }
         }
@@ -1891,6 +1853,8 @@ async fn event_loop(
                         let marker = format!("[image: {name}] ");
                         app.input.insert_str(app.cursor, &marker);
                         app.cursor += marker.len();
+                    } else if let Some(why) = dropped_refusal(s) {
+                        app.push(format!("  ⎿ {why}"), App::dim());
                     } else {
                         let lines = s.lines().count().max(1);
                         if should_collapse_paste(s) {
@@ -3597,8 +3561,26 @@ mod tests {
     /// Write a real (tiny) file with the given name in a temp dir; return its path.
     fn touch(name: &str) -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!("oxio_ddtest_{name}"));
-        std::fs::write(&p, b"x").unwrap();
+        let bytes: &[u8] = if name.ends_with(".png") {
+            b"\x89PNG\r\n\x1a\n"
+        } else {
+            b"x"
+        };
+        std::fs::write(&p, bytes).unwrap();
         p
+    }
+
+    #[test]
+    fn a_dropped_binary_is_refused_and_text_is_not() {
+        let mp3 = std::env::temp_dir().join("oxio_ddtest_song.mp3");
+        std::fs::write(&mp3, crate::intake::MP3_HEAD).unwrap();
+        let why = super::dropped_refusal(mp3.to_str().unwrap()).unwrap();
+        assert!(why.contains("can't be attached"));
+        let txt = touch("ok.txt");
+        assert_eq!(super::dropped_refusal(txt.to_str().unwrap()), None);
+        assert_eq!(super::dropped_refusal("just words"), None);
+        std::fs::remove_file(&mp3).ok();
+        std::fs::remove_file(&txt).ok();
     }
 
     #[test]

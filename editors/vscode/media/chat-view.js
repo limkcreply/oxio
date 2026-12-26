@@ -14,6 +14,7 @@ const running = document.getElementById("running");
 const runningLabel = document.getElementById("running-label");
 const runningTime = document.getElementById("running-time");
 const queueEl = document.getElementById("queue");
+const attachEl = document.getElementById("attachments");
 
 const ICON_SEND =
   '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M3.5 7.5L8 3l4.5 4.5"/></svg>';
@@ -61,7 +62,6 @@ let turnStart = 0;
 let timer = null;
 let pendingApproval = null;
 let replaying = false;
-let answerStamped = false;
 let turnAnswer = [];
 let lastDay = "";
 
@@ -329,10 +329,11 @@ function updateStatus() {
 
 function renderQueue() {
   queueEl.textContent = "";
-  queued.forEach((text, i) => {
+  queued.forEach((item, i) => {
     const row = el("div", "queued");
     row.appendChild(el("span", "queued-label", "Queued"));
-    row.appendChild(el("span", "queued-text", text));
+    const names = item.files.map((f) => f.split(/[\\/]/).pop());
+    row.appendChild(el("span", "queued-text", [item.text, ...names.map((n) => `📎 ${n}`)].filter(Boolean).join("  ")));
     const x = el("button", "queued-x", "×");
     x.title = "Remove from queue";
     x.type = "button";
@@ -347,9 +348,62 @@ function renderQueue() {
 
 function sendNextQueued() {
   if (busy || replaying || !queued.length) return;
-  const text = queued.shift();
+  const item = queued.shift();
   renderQueue();
-  vscode.postMessage({ type: "prompt", text });
+  vscode.postMessage({ type: "prompt", text: item.text, files: item.files });
+}
+
+// oxio also enforces this when the message arrives (intake::MAX_FILES).
+const MAX_ATTACH = 10;
+let attachments = [];
+let attachNotes = [];
+
+// Keeps what still fits under the cap and notes the rest.
+function capped(list) {
+  const room = Math.max(MAX_ATTACH - attachments.length, 0);
+  if (list.length > room) {
+    attachNotes.push(`Up to ${MAX_ATTACH} files per message. ${list.length - room} not added.`);
+  }
+  return list.slice(0, room);
+}
+
+function renderAttachments() {
+  attachEl.textContent = "";
+  for (const n of attachNotes) attachEl.appendChild(el("div", "attachment-note", n));
+  attachments.forEach((a, i) => {
+    const chip = el("span", "attachment");
+    chip.title = a.path;
+    chip.appendChild(el("span", "attachment-name", `📎 ${a.name}`));
+    const x = el("button", "attachment-x", "×");
+    x.type = "button";
+    x.title = "Remove";
+    x.addEventListener("click", () => {
+      attachments.splice(i, 1);
+      renderAttachments();
+    });
+    chip.appendChild(x);
+    attachEl.appendChild(chip);
+  });
+}
+
+function addAttachments(files, refused) {
+  attachNotes.push(...(refused || []));
+  const fresh = files.filter((f) => !attachments.some((a) => a.path === f.path));
+  attachments.push(...capped(fresh));
+  renderAttachments();
+  input.focus();
+}
+
+function sendBytes(files) {
+  attachNotes = [];
+  const fits = capped(files);
+  renderAttachments();
+  for (const f of fits) {
+    const reader = new FileReader();
+    reader.onload = () =>
+      vscode.postMessage({ type: "dropBytes", name: f.name || "pasted.png", data: String(reader.result).split(",")[1] || "" });
+    reader.readAsDataURL(f);
+  }
 }
 
 function onContext(m) {
@@ -471,7 +525,7 @@ function onApproval(m) {
   instead.placeholder = "Tell oxio what to do instead, then Enter";
   instead.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && instead.value.trim()) {
-      queued.unshift(instead.value.trim());
+      queued.unshift({ text: instead.value.trim(), files: [] });
       renderQueue();
       decide("deny");
     } else if (e.key === "Escape") {
@@ -550,16 +604,19 @@ function handle(m) {
     case "context":
       onContext(m);
       break;
+    case "attached":
+      addAttachments(m.files || [], m.refused);
+      break;
     case "user": {
       endSteps();
       dayDivider(m.at);
       turnAnswer = [];
       const wrap = el("div", "item user-wrap");
       wrap.appendChild(el("div", "stamp", clock(m.at)));
-      answerStamped = false;
       const node = el("div", "user");
       node.appendChild(el("div", "user-text", m.text));
       if (m.chip) node.appendChild(el("div", "chip", m.chip));
+      if (m.files && m.files.length) node.appendChild(el("div", "chip", m.files.map((f) => `📎 ${f}`).join("  ")));
       wrap.appendChild(node);
       add(wrap);
       setBusy(true, m.at);
@@ -570,10 +627,6 @@ function handle(m) {
         endSteps();
         prose = { raw: "", node: add(el("div", "item prose")) };
         turnAnswer.push(prose);
-        if (!answerStamped) {
-          prose.node.dataset.stamp = clock(m.at);
-          answerStamped = true;
-        }
       }
       prose.raw += m.text;
       renderProse();
@@ -681,16 +734,58 @@ window.addEventListener("message", (e) => handle(e.data));
 
 function submitInput() {
   const text = input.value.trim();
-  if (!text) return;
+  const files = attachments.map((a) => a.path);
+  if (!text && !files.length) return;
   input.value = "";
   grow();
+  attachments = [];
+  attachNotes = [];
+  renderAttachments();
   if (busy) {
-    queued.push(text);
+    queued.push({ text, files });
     renderQueue();
   } else {
-    vscode.postMessage({ type: "prompt", text });
+    vscode.postMessage({ type: "prompt", text, files });
   }
 }
+
+document.getElementById("attach").addEventListener("click", () => {
+  attachNotes = [];
+  vscode.postMessage({ type: "pickFiles" });
+});
+
+document.addEventListener("dragover", (e) => {
+  e.preventDefault();
+  document.body.classList.add("dragging");
+});
+
+document.addEventListener("dragleave", (e) => {
+  if (!e.relatedTarget) document.body.classList.remove("dragging");
+});
+
+document.addEventListener("drop", (e) => {
+  e.preventDefault();
+  document.body.classList.remove("dragging");
+  const dt = e.dataTransfer;
+  const uris = (dt.getData("application/vnd.code.uri-list") || dt.getData("text/uri-list") || "")
+    .split(/\r?\n/)
+    .map((u) => u.trim())
+    .filter((u) => u && !u.startsWith("#"));
+  if (uris.length) {
+    attachNotes = [];
+    vscode.postMessage({ type: "dropUris", uris: capped(uris) });
+    renderAttachments();
+  }
+  else if (dt.files && dt.files.length) sendBytes([...dt.files]);
+});
+
+input.addEventListener("paste", (e) => {
+  const files = [...(e.clipboardData?.files || [])];
+  if (files.length) {
+    e.preventDefault();
+    sendBytes(files);
+  }
+});
 
 document.getElementById("composer").addEventListener("submit", (e) => {
   e.preventDefault();
