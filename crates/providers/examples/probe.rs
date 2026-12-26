@@ -53,6 +53,7 @@ async fn main() {
                     Ok(StreamEvent::AgentActivity { agent, text, .. }) => {
                         print!("\x1b[2m[{agent}] {text}\x1b[0m")
                     }
+                    Ok(StreamEvent::UserMessageArrived(t)) => println!("\n> {t}"),
                     Err(e) => {
                         eprintln!("stream() ERROR: {e}");
                         std::process::exit(1);

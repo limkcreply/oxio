@@ -26,9 +26,17 @@ struct Cli {
     #[arg(long = "resume", num_args = 0..=1, default_missing_value = "")]
     resume: Option<String>,
     /// Run without the terminal screen, one JSON object per line on stdin and stdout.
-    /// Used by the VS Code chat panel.
+    /// Used by the VS Code chat panel. Protocol: docs/stream-json.md
     #[arg(long = "stream-json")]
     stream_json: bool,
+    /// How writes and commands are approved for this run: prompt (ask), accept (run without
+    /// asking) or deny. Overrides `[defaults] approval`.
+    #[arg(long, value_parser = ["prompt", "accept", "deny"])]
+    approval: Option<String>,
+    /// How a message sent while a turn runs reaches the model: wrap (with a note saying it
+    /// arrived mid-turn) or bare (exactly as typed). Overrides `[defaults] mid_turn`.
+    #[arg(long = "mid-turn", value_parser = ["wrap", "bare"])]
+    mid_turn: Option<String>,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -154,6 +162,19 @@ enum ProviderCmd {
     Remove { name: String },
 }
 
+/// Per-run flags layered over the loaded config. Apply only right before running: the
+/// result must never reach `config::save`, or a one-off flag becomes permanent.
+fn with_run_flags(cfg: &Config, approval: &Option<String>, mid_turn: &Option<String>) -> Config {
+    let mut run = cfg.clone();
+    if let Some(a) = approval {
+        run.defaults.approval = a.clone();
+    }
+    if let Some(m) = mid_turn {
+        run.defaults.mid_turn = Some(m.clone());
+    }
+    run
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
@@ -166,7 +187,14 @@ async fn main() -> anyhow::Result<()> {
             ConfigCmd::Show => print!("{}", toml::to_string_pretty(&cfg)?),
         },
         Some(Cmd::Doctor) => doctor(&cfg).await?,
-        Some(Cmd::Repl) => ui::run_interactive(&cfg, cli.continue_session, cli.resume).await?,
+        Some(Cmd::Repl) => {
+            ui::run_interactive(
+                &with_run_flags(&cfg, &cli.approval, &cli.mid_turn),
+                cli.continue_session,
+                cli.resume,
+            )
+            .await?
+        }
         Some(Cmd::Session { action }) => {
             let sessions = session::list_sessions();
             match action {
@@ -374,7 +402,9 @@ async fn main() -> anyhow::Result<()> {
                 ),
             }
         }
-        None if cli.stream_json => ui::run_stream_json(&cfg).await?,
+        None if cli.stream_json => {
+            ui::run_stream_json(&with_run_flags(&cfg, &cli.approval, &cli.mid_turn)).await?
+        }
         None => {
             if cli.prompt.is_empty() {
                 // Onboarding fires ONLY on a genuinely empty config (no providers at all) -
@@ -399,9 +429,20 @@ async fn main() -> anyhow::Result<()> {
                 if let Some(hint) = ui::reconcile_primary_model(&mut cfg).await {
                     eprintln!("{hint}");
                 }
-                ui::run_interactive(&cfg, cli.continue_session, cli.resume).await?;
+                ui::run_interactive(
+                    &with_run_flags(&cfg, &cli.approval, &cli.mid_turn),
+                    cli.continue_session,
+                    cli.resume,
+                )
+                .await?;
             } else {
-                ui::run_once(&cfg, &cli.prompt.join(" ")).await?;
+                ui::run_once(
+                    &with_run_flags(&cfg, &cli.approval, &cli.mid_turn),
+                    &cli.prompt.join(" "),
+                    cli.continue_session,
+                    cli.resume,
+                )
+                .await?;
             }
         }
     }

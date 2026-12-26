@@ -1901,6 +1901,15 @@ enum EmptyCue {
 pub struct Tasks {
     next: AtomicU64,
     map: Mutex<HashMap<u64, BgTask>>,
+    finished: Mutex<Option<tokio::sync::mpsc::UnboundedSender<TaskDone>>>,
+}
+
+/// A background task that ran to its end. A task stopped with `task_stop` sends none.
+#[derive(Debug, Clone)]
+pub struct TaskDone {
+    pub id: u64,
+    pub label: String,
+    pub output: String,
 }
 
 struct BgTask {
@@ -1910,11 +1919,59 @@ struct BgTask {
     output: Arc<Mutex<String>>,
     done: Arc<AtomicBool>,
     abort: tokio::task::AbortHandle,
+    started: std::time::Instant,
 }
 
 impl Tasks {
     pub fn new() -> Arc<Self> {
         Arc::new(Tasks::default())
+    }
+
+    /// Where finished tasks are announced. Only tasks started after this call are announced.
+    pub fn on_finished(&self, tx: tokio::sync::mpsc::UnboundedSender<TaskDone>) {
+        *self.finished.lock().unwrap() = Some(tx);
+    }
+
+    /// Stop a task: its future is dropped, so a running command is killed (`kill_on_drop`)
+    /// and a sub-agent's model call is cancelled. A stopped task sends no `TaskDone`.
+    pub fn stop(&self, id: u64) -> bool {
+        match self.map.lock().unwrap().get(&id) {
+            Some(t) => {
+                t.abort.abort();
+                t.done.store(true, Ordering::SeqCst);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Tasks still running, oldest first: id, label, seconds since start.
+    pub fn running(&self) -> Vec<(u64, String, u64)> {
+        let mut out: Vec<(u64, String, u64)> = self
+            .map
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, t)| !t.done.load(Ordering::SeqCst))
+            .map(|(id, t)| (*id, t.cmd.clone(), t.started.elapsed().as_secs()))
+            .collect();
+        out.sort_by_key(|(id, _, _)| *id);
+        out
+    }
+
+    /// Whether finished tasks reach anyone. One-shot runs end with the turn, so nothing
+    /// would report a background task's result there.
+    pub fn announces(&self) -> bool {
+        self.finished.lock().unwrap().is_some()
+    }
+
+    fn reporter(&self, id: u64, label: String) -> impl FnOnce(String) + Send + 'static {
+        let tx = self.finished.lock().unwrap().clone();
+        move |output| {
+            if let Some(tx) = tx {
+                let _ = tx.send(TaskDone { id, label, output });
+            }
+        }
     }
 
     /// Spawn an arbitrary future detached, draining its final `String` into the same
@@ -1927,11 +1984,14 @@ impl Tasks {
         let output = Arc::new(Mutex::new(String::new()));
         let done = Arc::new(AtomicBool::new(false));
         let (o, d) = (output.clone(), done.clone());
-        let handle = tokio::spawn(async move {
-            *o.lock().unwrap() = fut.await;
-            d.store(true, Ordering::SeqCst);
-        });
         let id = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+        let report = self.reporter(id, label.clone());
+        let handle = tokio::spawn(async move {
+            let out = fut.await;
+            *o.lock().unwrap() = out.clone();
+            d.store(true, Ordering::SeqCst);
+            report(out);
+        });
         self.map.lock().unwrap().insert(
             id,
             BgTask {
@@ -1939,6 +1999,7 @@ impl Tasks {
                 output,
                 done,
                 abort: handle.abort_handle(),
+                started: std::time::Instant::now(),
             },
         );
         id
@@ -1961,13 +2022,17 @@ impl Tasks {
         let output = Arc::new(Mutex::new(String::new()));
         let done = Arc::new(AtomicBool::new(false));
         let (o, d) = (output.clone(), done.clone());
-        let handle = tokio::spawn(async move {
-            if let Ok(out) = child.wait_with_output().await {
-                *o.lock().unwrap() = format_exec(out.status.code(), &out.stdout, &out.stderr);
-            }
-            d.store(true, Ordering::SeqCst);
-        });
         let id = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+        let report = self.reporter(id, command.to_string());
+        let handle = tokio::spawn(async move {
+            let text = match child.wait_with_output().await {
+                Ok(out) => format_exec(out.status.code(), &out.stdout, &out.stderr),
+                Err(e) => format!("could not wait for the command: {e}"),
+            };
+            *o.lock().unwrap() = text.clone();
+            d.store(true, Ordering::SeqCst);
+            report(text);
+        });
         self.map.lock().unwrap().insert(
             id,
             BgTask {
@@ -1975,6 +2040,7 @@ impl Tasks {
                 output,
                 done,
                 abort: handle.abort_handle(),
+                started: std::time::Instant::now(),
             },
         );
         Ok(id)
@@ -2004,8 +2070,10 @@ impl Tool for BashTool {
             description: format!(
                 "Run a shell command; returns combined stdout/stderr + exit code. Commands run in \
 {}. Use for builds, tests, git, and anything without a dedicated tool. Set `background:true` for a \
-long-running command - it returns a task id you poll with `task_output`. Prefer the dedicated tools \
-when they fit.\n\
+long-running command (a build, a flash, a long query). It returns a task id at once, and when the \
+command finishes you are woken automatically with its exit code and output, so end your turn \
+instead of polling. To wait for an event, run a check loop in the background, for example \
+`until curl -sf localhost:8080/health; do sleep 10; done`. Prefer the dedicated tools when they fit.\n\
 For GitHub (repos, pull requests, issues, commits, releases, any github.com URL) use `gh`, or \
 `curl -s https://api.github.com/...` when `gh` is not installed. The API is the source of record for \
 GitHub, web search is not.\n\
@@ -2183,7 +2251,13 @@ impl Tool for TaskList {
             } else {
                 "running"
             };
-            out.push_str(&format!("{id} [{status}] {}\n", t.cmd));
+            let secs = t.started.elapsed().as_secs();
+            out.push_str(&format!(
+                "{id} [{status}, started {}m{:02}s ago] {}\n",
+                secs / 60,
+                secs % 60,
+                t.cmd
+            ));
         }
         Ok(ToolOutput::ok(out.trim_end().to_string()))
     }
@@ -2243,14 +2317,10 @@ impl Tool for TaskStop {
             Some(i) => i,
             None => return Ok(ToolOutput::error("task_stop: missing integer 'id'")),
         };
-        let map = self.tasks.map.lock().unwrap();
-        match map.get(&id) {
-            None => Ok(ToolOutput::error(format!("task_stop: no task {id}"))),
-            Some(t) => {
-                t.abort.abort(); // drops the drainer future → child dropped → kill_on_drop kills it
-                t.done.store(true, Ordering::SeqCst);
-                Ok(ToolOutput::ok(format!("stopped task {id}")))
-            }
+        if self.tasks.stop(id) {
+            Ok(ToolOutput::ok(format!("stopped task {id}")))
+        } else {
+            Ok(ToolOutput::error(format!("task_stop: no task {id}")))
         }
     }
 }
@@ -3486,6 +3556,76 @@ pub fn builtin() -> Vec<Arc<dyn Tool>> {
 /// one - so another tool built outside this list (e.g. `swarm`) can background work
 /// onto the same registry `task_output`/`task_list`/`task_stop` already poll, and the
 /// model sees one unified task list rather than two it can't tell apart.
+const MAX_WAKE_SECS: u64 = 24 * 60 * 60;
+
+fn human_secs(s: u64) -> String {
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 if s.is_multiple_of(60) => format!("{}m", s / 60),
+        60..=3599 => format!("{}m {}s", s / 60, s % 60),
+        _ => format!("{}h {}m", s / 3600, (s % 3600) / 60),
+    }
+}
+
+/// A background task that only waits, so the session is woken with its note through the
+/// same path as a finished background command.
+pub struct WakeAfter {
+    tasks: Arc<Tasks>,
+}
+
+#[async_trait]
+impl Tool for WakeAfter {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "wake_after".into(),
+            description:
+                "Wake yourself up after a delay, with a note saying what to do then. Use it \
+to check back on something that has no command to watch (a deploy, a CI run, a person replying). \
+Returns at once. End your turn after calling it. You are woken automatically when it fires, so \
+never poll or sleep in a loop."
+                    .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "seconds": { "type": "integer", "minimum": 1, "maximum": MAX_WAKE_SECS, "description": "how long to wait" },
+                    "note": { "type": "string", "description": "what to do when woken" }
+                },
+                "required": ["seconds", "note"]
+            }),
+        }
+    }
+    fn summarize(&self, input: &Value) -> String {
+        let secs = input.get("seconds").and_then(|v| v.as_u64()).unwrap_or(0);
+        format!("Wake after {}", human_secs(secs))
+    }
+    async fn call(&self, input: Value, _ctx: &Ctx) -> Result<ToolOutput> {
+        let Some(secs) = input
+            .get("seconds")
+            .and_then(|v| v.as_u64())
+            .filter(|s| (1..=MAX_WAKE_SECS).contains(s))
+        else {
+            return Ok(ToolOutput::error(format!(
+                "wake_after: 'seconds' must be a whole number from 1 to {MAX_WAKE_SECS}"
+            )));
+        };
+        let note = input
+            .get("note")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let label = format!("wake after {}: {note}", human_secs(secs));
+        let id = self.tasks.spawn_future(label, async move {
+            tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+            format!("Time is up. Note: {note}")
+        });
+        Ok(ToolOutput::ok(format!(
+            "Wake-up {id} set for {}. End your turn now. You will be woken with the note.",
+            human_secs(secs)
+        )))
+    }
+}
+
 pub fn builtin_with_tasks(tasks: Arc<Tasks>) -> Vec<Arc<dyn Tool>> {
     let mut v: Vec<Arc<dyn Tool>> = vec![
         Arc::new(ReadFile),
@@ -3507,7 +3647,10 @@ pub fn builtin_with_tasks(tasks: Arc<Tasks>) -> Vec<Arc<dyn Tool>> {
         Arc::new(TaskOutput {
             tasks: tasks.clone(),
         }),
-        Arc::new(TaskStop { tasks }),
+        Arc::new(TaskStop {
+            tasks: tasks.clone(),
+        }),
+        Arc::new(WakeAfter { tasks }),
         Arc::new(Worktree),
         Arc::new(GitTool),
         Arc::new(GenerateImage),
@@ -3523,6 +3666,59 @@ pub fn builtin_with_tasks(tasks: Arc<Tasks>) -> Vec<Arc<dyn Tool>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_finished_background_task_is_announced_once() {
+        let tasks = Tasks::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tasks.on_finished(tx);
+        let id = tasks.spawn_future("label".into(), async { "out".to_string() });
+        let td = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (td.id, td.label.as_str(), td.output.as_str()),
+            (id, "label", "out")
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn wake_after_fires_with_its_note_and_refuses_bad_delays() {
+        let tasks = Tasks::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tasks.on_finished(tx);
+        let wake = WakeAfter {
+            tasks: tasks.clone(),
+        };
+        let set = wake
+            .call(json!({"seconds": 1, "note": "check CI"}), &Ctx::default())
+            .await
+            .unwrap();
+        assert!(!set.is_error, "{}", set.content);
+        let td = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(td.label.starts_with("wake after 1s"));
+        assert!(td.output.contains("check CI"));
+        for bad in [
+            json!({"seconds": 0, "note": "x"}),
+            json!({"seconds": MAX_WAKE_SECS + 1, "note": "x"}),
+            json!({"note": "x"}),
+        ] {
+            assert!(wake.call(bad, &Ctx::default()).await.unwrap().is_error);
+        }
+    }
+
+    #[test]
+    fn wake_delays_read_as_people_say_them() {
+        assert_eq!(human_secs(59), "59s");
+        assert_eq!(human_secs(300), "5m");
+        assert_eq!(human_secs(90), "1m 30s");
+        assert_eq!(human_secs(3700), "1h 1m");
+    }
 
     #[test]
     fn search_command_classification() {
@@ -4412,7 +4608,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            listed.content.contains("[done]"),
+            listed.content.contains("[done, started ") && listed.content.contains("s ago]"),
             "task_list shows done; got {:?}",
             listed.content
         );
