@@ -889,3 +889,62 @@ body.dragging .box {
   border-color: var(--oxio-mark);
   box-shadow: 0 0 0 1px var(--oxio-mark);
 }
+
+/* The hero centres its children at their content width, so a long title would widen the
+   list past the panel and push the whole hero off both edges. Stretch it instead. */
+#recent {
+  align-self: stretch;
+  max-width: 420px;
+  width: 100%;
+  margin: 18px auto 0;
+  text-align: left;
+}
+
+.recent-title {
+  margin-bottom: 6px;
+  font-size: 0.85em;
+  color: var(--vscode-descriptionForeground);
+}
+
+.recent-item {
+  display: flex;
+  gap: 10px;
+  width: 100%;
+  margin-bottom: 4px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  text-align: left;
+  color: var(--vscode-foreground);
+  background: var(--vscode-input-background);
+  border: 1px solid transparent;
+  cursor: pointer;
+}
+
+.recent-item:hover {
+  border-color: var(--oxio-accent);
+}
+
+.recent-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.recent-when {
+  flex: none;
+  font-size: 0.85em;
+  color: var(--vscode-descriptionForeground);
+}
+
+.inline-btn {
+  margin-left: 6px;
+  padding: 0 8px;
+  font-size: 0.95em;
+  border-radius: 4px;
+  color: var(--oxio-on-accent);
+  background: var(--oxio-accent);
+  border: none;
+  cursor: pointer;
+}

@@ -15,7 +15,7 @@ machine with your own config and models, in the folder you have open.
 - File changes wait for your approval. The card shows the diff, and you answer with `1` (allow),
   `2` (deny), the arrow keys and Enter, or Esc. You can also type what to do instead.
 - Select code in the editor and it goes with your next message.
-- Messages typed while oxio works are queued and sent in order.
+- A message typed while oxio works joins that turn before its next step.
 - Each answer can be copied or opened in an editor as markdown.
 - The `+` button in the panel starts a new chat.
 

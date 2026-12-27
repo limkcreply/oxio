@@ -82,6 +82,7 @@ pub struct Outcome {
     pub text: String,
     pub usage: Usage,
     pub messages: Vec<Message>,
+    pub hit_step_limit: bool,
 }
 
 /// Drives one turn over the registered modules.
@@ -100,6 +101,11 @@ impl Kernel {
             max_tool_iterations: 16,
             bare_mid_turn: false,
         }
+    }
+
+    pub fn with_max_steps(mut self, steps: usize) -> Self {
+        self.max_tool_iterations = steps.max(1);
+        self
     }
 
     /// Deliver the user's mid-turn messages exactly as typed, without the note saying they
@@ -200,6 +206,7 @@ impl Kernel {
 
         let provider = self.primary()?;
 
+        let mut finished = false;
         for _ in 0..self.max_tool_iterations {
             if ctx.is_cancelled() {
                 state.last_error = Some("cancelled".into());
@@ -254,6 +261,7 @@ impl Kernel {
 
             let has_calls = !message.tool_calls.is_empty();
             if stop_reason != StopReason::ToolUse || !has_calls {
+                finished = true;
                 break;
             }
 
@@ -328,6 +336,18 @@ impl Kernel {
             }
         }
 
+        if !finished {
+            sink.send(StreamEvent::Notice {
+                level: NoticeLevel::Warn,
+                text: format!(
+                    "stopped after {} model calls, the step limit (max_steps in config.toml). \
+The task may be unfinished: ask to continue.",
+                    self.max_tool_iterations
+                ),
+            })
+            .await;
+        }
+
         self.at(Hook::PostTurn, &mut state, sink).await?;
 
         let text = state
@@ -342,6 +362,7 @@ impl Kernel {
             text,
             usage: state.usage,
             messages: state.messages,
+            hit_step_limit: !finished,
         })
     }
 }

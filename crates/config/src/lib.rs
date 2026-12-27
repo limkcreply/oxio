@@ -257,6 +257,8 @@ pub struct Defaults {
     /// saying it arrived mid-turn, `bare` passes the user's text exactly as typed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mid_turn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<usize>,
     /// Corrective-hint layer toggle. Default on (`None` = on): a tool's error output is
     /// augmented with a per-tool usage hint to guide the model's retry. Set
     /// `tool_hints = false` for a strong model that needs no coaching.
@@ -299,6 +301,12 @@ pub struct ProviderCfg {
     /// models are typically `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vision: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_timeout: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_token_budget: Option<u32>,
 }
 
 /// Per-model attributes (`[models.<id>]`), merged in by the active model id. These
@@ -464,6 +472,9 @@ impl Config {
                 reasoning_effort: None,
                 context_window: None,
                 vision: None,
+                connect_timeout: None,
+                send_reasoning: None,
+                thinking_token_budget: None,
             },
         );
         Config {
@@ -479,6 +490,7 @@ impl Config {
                 auto_memory: false,
                 approval: String::new(),
                 mid_turn: None,
+                max_steps: None,
                 tool_hints: None,
                 suggestions: None,
             },

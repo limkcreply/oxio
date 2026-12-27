@@ -73,6 +73,76 @@ function refusal(file) {
   return looksLikeText(head) ? null : `${name} can't be attached: ${READABLE}`;
 }
 
+function workspaceDir() {
+  return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? os.homedir();
+}
+
+// oxio keeps each conversation as a .jsonl file under .oxio/sessions in the folder it runs in.
+function sessionsDir() {
+  const dir = process.env.OXIO_SESSION_DIR;
+  return dir ? path.resolve(workspaceDir(), dir) : path.join(workspaceDir(), ".oxio", "sessions");
+}
+
+const MID_TURN = "The user sent a new message while you were working:\n";
+
+function firstUserLine(file) {
+  let head;
+  try {
+    const fd = fs.openSync(file, "r");
+    try {
+      const buf = Buffer.alloc(65536);
+      head = buf.subarray(0, fs.readSync(fd, buf, 0, buf.length, 0)).toString("utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (_e) {
+    return "";
+  }
+  for (const line of head.split("\n")) {
+    let rec;
+    try {
+      rec = JSON.parse(line);
+    } catch (_e) {
+      continue;
+    }
+    const msg = rec.message;
+    if (!msg || msg.role !== "user") continue;
+    let text = (msg.content || [])
+      .filter((c) => c.type === "text")
+      .map((c) => c.text)
+      .join(" ");
+    if (text.startsWith("[Automatic notice from oxio")) continue;
+    if (text.startsWith(MID_TURN)) text = text.slice(MID_TURN.length);
+    const first = text.split("\n").find((l) => l.trim()) || "";
+    if (first) return first.length > 80 ? `${first.slice(0, 79)}…` : first;
+  }
+  return "";
+}
+
+function recentSessions(n = 5) {
+  let names;
+  try {
+    names = fs.readdirSync(sessionsDir()).filter((f) => f.endsWith(".jsonl"));
+  } catch (_e) {
+    return [];
+  }
+  return names
+    .map((f) => {
+      const file = path.join(sessionsDir(), f);
+      let at = 0;
+      try {
+        at = fs.statSync(file).mtimeMs;
+      } catch (_e) {
+        // vanished between listing and reading
+      }
+      return { file, id: f.slice(0, -".jsonl".length), at };
+    })
+    .sort((a, b) => b.at - a.at)
+    .map((s) => ({ id: s.id, at: s.at, title: firstUserLine(s.file) }))
+    .filter((s) => s.title)
+    .slice(0, n);
+}
+
 class ChatProvider {
   constructor(context, currentSelection) {
     this.context = context;
@@ -147,9 +217,9 @@ class ChatProvider {
     });
   }
 
-  start() {
-    const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? os.homedir();
-    const proc = cp.spawn(oxioCommand(), ["--stream-json"], { cwd, env: process.env });
+  start(args = this.context.workspaceState.get("oxio.continue") && recentSessions(1).length ? ["--continue"] : []) {
+    const cwd = workspaceDir();
+    const proc = cp.spawn(oxioCommand(), ["--stream-json", ...args], { cwd, env: process.env });
     this.proc = proc;
     let stderr = "";
     proc.stdin.on("error", () => {});
@@ -183,21 +253,42 @@ class ChatProvider {
   }
 
   newChat() {
+    this.context.workspaceState.update("oxio.continue", false);
+    this.restart([]);
+  }
+
+  restart(args) {
     const old = this.proc;
     this.proc = null;
     old?.kill();
     this.log = [];
     this.view?.webview.postMessage({ type: "cleared" });
-    this.start();
+    this.view?.webview.postMessage({ type: "recent", items: args.length ? [] : recentSessions() });
+    this.start(args);
+  }
+
+  remember() {
+    this.context.workspaceState.update("oxio.continue", true);
   }
 
   fromView(m) {
     switch (m.type) {
       case "loaded":
         this.view?.webview.postMessage({ type: "replay", items: this.log });
+        if (!this.log.some((e) => e.type === "user" || e.type === "history")) {
+          this.view?.webview.postMessage({ type: "recent", items: recentSessions() });
+        }
         this.pushContext();
         break;
+      case "reloadWindow":
+        vscode.commands.executeCommand("workbench.action.reloadWindow");
+        break;
+      case "resume":
+        this.remember();
+        this.restart(m.id ? ["--resume", String(m.id)] : ["--continue"]);
+        break;
       case "prompt": {
+        this.remember();
         const sel = this.currentSelection();
         let text = m.text;
         let chip = null;
@@ -321,6 +412,7 @@ class ChatProvider {
         <li>File changes show a diff and wait for your approval</li>
         <li>Enter sends, Shift+Enter starts a new line</li>
       </ul>
+      <div id="recent"></div>
     </div>
   </div>
   <div id="log"></div>

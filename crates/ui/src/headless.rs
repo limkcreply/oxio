@@ -6,7 +6,8 @@
 //!      `{"type":"answer","id":N,"text":..|null}`, `{"type":"cancel"}`, `{"type":"stop","id":N}`,
 //!      `{"type":"mode","mode":"manual|auto"}`
 //! Out: `ready`, `text`, `thinking`, `notice`, `agent`, `usage`, `approval`, `question`,
-//!      `user_arrived`, `tasks`, `task_done`, `mode`, `turn_end`, `error`
+//!      `user_arrived`, `tasks`, `task_done`, `mode`, `history`, `model`, `updated`, `turn_end`,
+//!      `error`
 //!
 //! A prompt sent while a turn runs joins that turn at its next step, and `user_arrived`
 //! reports the moment it does. `steer` marks a prompt the panel has not shown yet: if no
@@ -119,6 +120,34 @@ fn mode_name(auto: &Option<Arc<std::sync::atomic::AtomicBool>>) -> &'static str 
     }
 }
 
+fn history_json(msgs: &[oxio_core::Message]) -> Vec<Value> {
+    use oxio_core::Role;
+    const MID_TURN: &str = "The user sent a new message while you were working:\n";
+    const MID_TURN_END: &str = "\n\nAddress the message above as you continue this turn.";
+    msgs.iter()
+        .filter_map(|m| {
+            let text = m.as_text();
+            if text.trim().is_empty() {
+                return None;
+            }
+            match m.role {
+                Role::User if text.starts_with("[Automatic notice from oxio") => {
+                    Some(json!({"role": "notice", "text": text}))
+                }
+                Role::User => {
+                    let typed = text
+                        .strip_prefix(MID_TURN)
+                        .map(|t| t.strip_suffix(MID_TURN_END).unwrap_or(t).to_string())
+                        .unwrap_or(text);
+                    Some(json!({"role": "user", "text": typed}))
+                }
+                Role::Assistant => Some(json!({"role": "assistant", "text": text})),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 /// Shows the finished task in the panel now and returns the notice for the model.
 fn announce(out: &Out, td: &tools::TaskDone) -> String {
     let (text, line) = crate::task_notice(td);
@@ -141,14 +170,24 @@ fn spawn_turn(
     tokio::spawn(async move {
         let sink = JsonSink(o.clone());
         let result = k.run_turn(text, &ctx, &sink).await;
+        let stop = match &result {
+            Ok(outcome) if outcome.hit_step_limit => "step_limit",
+            Ok(_) => "done",
+            Err(oxio_core::OxioError::Cancelled) => "cancelled",
+            Err(_) => "error",
+        };
         let error = result.err().map(|e| e.to_string());
-        let _ = o.send(json!({"type": "turn_end", "error": error}));
+        let _ = o.send(json!({"type": "turn_end", "error": error, "stop": stop}));
         let _ = done.send(());
     });
     (cancel, inbox)
 }
 
-pub async fn run_stream_json(cfg: &Config) -> anyhow::Result<()> {
+pub async fn run_stream_json(
+    cfg: &Config,
+    continue_session: bool,
+    resume: Option<String>,
+) -> anyhow::Result<()> {
     let (out, mut out_rx) = mpsc::unbounded_channel::<Value>();
     let writer = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
@@ -174,24 +213,45 @@ pub async fn run_stream_json(cfg: &Config) -> anyhow::Result<()> {
     let (task_tx, mut task_rx) = mpsc::unbounded_channel::<tools::TaskDone>();
     let mut shown_tasks: Vec<u64> = Vec::new();
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    let mut follow = crate::ConfigFollow::new(cfg);
+    let mut binary = crate::BinaryWatch::new();
     let (approver, auto) = crate::approver_for(cfg, approver);
-    let (kernel, tasks) = match crate::build_kernel(cfg, approver, Some(ask_tx), None).await {
-        Ok((kernel, _, _, _, ctl)) => {
-            ctl.tasks.on_finished(task_tx);
-            (Arc::new(kernel), ctl.tasks)
-        }
-        Err(e) => {
-            let _ = out.send(json!({"type": "error", "message": e.to_string()}));
-            drop(out);
-            let _ = writer.await;
-            return Ok(());
-        }
-    };
+    let (kernel, tasks, session, slot) =
+        match crate::build_kernel(cfg, approver, Some(ask_tx), None).await {
+            Ok((kernel, session, _, _, ctl)) => {
+                ctl.tasks.on_finished(task_tx);
+                (Arc::new(kernel), ctl.tasks, session, ctl.provider)
+            }
+            Err(e) => {
+                let _ = out.send(json!({"type": "error", "message": e.to_string()}));
+                drop(out);
+                let _ = writer.await;
+                return Ok(());
+            }
+        };
     let (provider, model) = cfg
         .primary()
         .map(|(name, pc)| (name.to_string(), pc.model.clone().unwrap_or_default()))
         .unwrap_or_default();
     let _ = out.send(json!({"type": "ready", "provider": provider, "model": model, "approval": crate::approval_mode(cfg), "mode": mode_name(&auto)}));
+    if continue_session || resume.is_some() {
+        // Bare --resume opens a picker on stdin, which here carries the protocol.
+        let loaded = if resume.as_deref() == Some("") {
+            Err("--resume needs a session id with --stream-json".to_string())
+        } else {
+            crate::apply_resume(&session, continue_session, &resume)
+        };
+        match loaded {
+            Ok(()) => {
+                let _ = out.send(
+                    json!({"type": "history", "messages": history_json(&session.snapshot())}),
+                );
+            }
+            Err(e) => {
+                let _ = out.send(json!({"type": "error", "message": format!("{e}, starting a new conversation")}));
+            }
+        }
+    }
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<()>();
@@ -292,9 +352,17 @@ pub async fn run_stream_json(cfg: &Config) -> anyhow::Result<()> {
                     },
                     "stop" => {
                         let id = msg["id"].as_u64().unwrap_or(0);
-                        if !tasks.stop(id) {
-                            let _ = out.send(json!({"type": "error", "message": format!("no task {id}")}));
-                        }
+                        let outcome = tasks.stop(id);
+                        let kind = match outcome {
+                            tools::StopOutcome::Stopped | tools::StopOutcome::AlreadyFinished => "notice",
+                            _ => "error",
+                        };
+                        let text = outcome.message(id);
+                        let _ = out.send(if kind == "notice" {
+                            json!({"type": "notice", "level": "info", "text": text})
+                        } else {
+                            json!({"type": "error", "message": text})
+                        });
                     }
                     "cancel" => {
                         if let Some(c) = &cancel {
@@ -317,6 +385,19 @@ pub async fn run_stream_json(cfg: &Config) -> anyhow::Result<()> {
                 }));
             }
             _ = tick.tick() => {
+                match follow.poll().await {
+                    Some(Ok((chain, name, model))) => {
+                        slot.set(chain);
+                        let _ = out.send(json!({"type": "model", "provider": name, "model": model}));
+                    }
+                    Some(Err(e)) => {
+                        let _ = out.send(json!({"type": "notice", "level": "warn", "text": e}));
+                    }
+                    None => {}
+                }
+                if binary.replaced() {
+                    let _ = out.send(json!({"type": "updated"}));
+                }
                 let running = tasks.running();
                 let ids: Vec<u64> = running.iter().map(|(id, _, _)| *id).collect();
                 if ids != shown_tasks {

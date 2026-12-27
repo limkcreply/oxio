@@ -162,6 +162,38 @@ enum ProviderCmd {
     Remove { name: String },
 }
 
+struct EndProcessesOnExit;
+
+impl Drop for EndProcessesOnExit {
+    fn drop(&mut self) {
+        ui::stop_all_processes();
+    }
+}
+
+async fn exit_signal() -> i32 {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::hangup()),
+        ) else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            _ = term.recv() => 143,
+            _ = int.recv() => 130,
+            _ = hup.recv() => 129,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        130
+    }
+}
+
 /// Per-run flags layered over the loaded config. Apply only right before running: the
 /// result must never reach `config::save`, or a one-off flag becomes permanent.
 fn with_run_flags(cfg: &Config, approval: &Option<String>, mid_turn: &Option<String>) -> Config {
@@ -177,6 +209,15 @@ fn with_run_flags(cfg: &Config, approval: &Option<String>, mid_turn: &Option<Str
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Programs oxio started (background commands and their children) end with it: on a normal
+    // return, on Ctrl-C and on SIGTERM. In the terminal UI Ctrl-C is a key, not a signal, and
+    // reaches the normal return.
+    let _cleanup = EndProcessesOnExit;
+    tokio::spawn(async {
+        let code = exit_signal().await;
+        ui::stop_all_processes();
+        std::process::exit(code);
+    });
     let cli = Cli::parse();
     load_dotenv();
     let mut cfg = ensure_config()?;
@@ -403,7 +444,12 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         None if cli.stream_json => {
-            ui::run_stream_json(&with_run_flags(&cfg, &cli.approval, &cli.mid_turn)).await?
+            ui::run_stream_json(
+                &with_run_flags(&cfg, &cli.approval, &cli.mid_turn),
+                cli.continue_session,
+                cli.resume,
+            )
+            .await?
         }
         None => {
             if cli.prompt.is_empty() {
@@ -567,6 +613,9 @@ fn provider_cmd(cfg: &mut Config, action: ProviderCmd) -> anyhow::Result<()> {
                 reasoning_effort,
                 context_window,
                 vision,
+                connect_timeout: None,
+                send_reasoning: None,
+                thinking_token_budget: None,
             };
             cfg.providers.insert(name.clone(), pc);
             let now_primary = cfg.defaults.primary.is_empty();

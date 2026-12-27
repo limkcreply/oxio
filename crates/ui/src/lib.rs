@@ -28,6 +28,10 @@ mod intake;
 mod headless;
 pub use headless::run_stream_json;
 
+pub fn stop_all_processes() {
+    tools::stop_all_processes();
+}
+
 mod mcp_state;
 mod oxio_help;
 pub use mcp_state::{McpState, ServerState};
@@ -96,7 +100,7 @@ pub async fn run_interactive(
 /// `Err` says why the requested session could not be loaded. Interactive modes report it and
 /// start fresh. One-shot stops, because a script that asked to continue must not silently
 /// get a new conversation.
-fn apply_resume(
+pub(crate) fn apply_resume(
     session: &session::SessionStore,
     continue_session: bool,
     resume: &Option<String>,
@@ -882,6 +886,123 @@ impl oxio_core::Transformer for ThinkingToggle {
             }
         }
         Ok(())
+    }
+}
+
+pub struct ConfigFollow {
+    mtime: Option<std::time::SystemTime>,
+    answers: String,
+    checked: std::time::Instant,
+}
+
+fn who_answers(cfg: &Config) -> String {
+    let chain: Vec<_> = std::iter::once(cfg.defaults.primary.as_str())
+        .chain(cfg.defaults.fallback.iter().map(String::as_str))
+        .map(|name| {
+            (
+                name,
+                cfg.providers
+                    .get(name)
+                    .map(|p| serde_json::to_string(p).ok()),
+            )
+        })
+        .collect();
+    format!("{chain:?}")
+}
+
+fn file_mtime(path: &std::path::Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+impl ConfigFollow {
+    pub fn new(cfg: &Config) -> Self {
+        ConfigFollow {
+            mtime: file_mtime(&config::config_path()),
+            answers: who_answers(cfg),
+            checked: std::time::Instant::now(),
+        }
+    }
+
+    /// At most once a second. `Some(Ok)` carries the new chain with the primary's name and
+    /// model, `Some(Err)` a config that changed but could not be used.
+    pub async fn poll(&mut self) -> Option<Result<(Arc<dyn Provider>, String, String), String>> {
+        if self.checked.elapsed() < std::time::Duration::from_secs(1) {
+            return None;
+        }
+        self.checked = std::time::Instant::now();
+        let mtime = file_mtime(&config::config_path());
+        if mtime == self.mtime {
+            return None;
+        }
+        self.mtime = mtime;
+        let cfg = match config::load() {
+            Ok(c) => c,
+            Err(e) => return Some(Err(format!("config.toml changed but did not load: {e}"))),
+        };
+        let answers = who_answers(&cfg);
+        if answers == self.answers {
+            return None;
+        }
+        self.answers = answers;
+        let (name, model) = cfg
+            .primary()
+            .map(|(n, pc)| (n.to_string(), pc.model.clone().unwrap_or_default()))
+            .unwrap_or_default();
+        Some(
+            resolve_chain(&cfg)
+                .await
+                .map(|(chain, _)| (chain, name, model))
+                .map_err(|e| format!("config.toml changed but {e}")),
+        )
+    }
+}
+
+pub struct BinaryWatch {
+    launched: Option<std::path::PathBuf>,
+    target: Option<std::path::PathBuf>,
+    mtime: Option<std::time::SystemTime>,
+    told: bool,
+}
+
+impl Default for BinaryWatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BinaryWatch {
+    pub fn new() -> Self {
+        let launched = std::env::args_os()
+            .next()
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.components().count() > 1)
+            .or_else(|| std::env::current_exe().ok());
+        let target = launched
+            .as_ref()
+            .and_then(|p| std::fs::canonicalize(p).ok());
+        let mtime = target.as_deref().and_then(file_mtime);
+        BinaryWatch {
+            launched,
+            target,
+            mtime,
+            told: false,
+        }
+    }
+
+    pub fn replaced(&mut self) -> bool {
+        if self.told {
+            return false;
+        }
+        let target = self
+            .launched
+            .as_ref()
+            .and_then(|p| std::fs::canonicalize(p).ok());
+        let mtime = target.as_deref().and_then(file_mtime);
+        if target.is_some() && (target != self.target || mtime != self.mtime) {
+            self.told = true;
+            return true;
+        }
+        false
     }
 }
 
@@ -1702,7 +1823,8 @@ context in `task`."
 
     Ok((
         Kernel::new(reg, model)
-            .with_bare_mid_turn(cfg.defaults.mid_turn.as_deref() == Some("bare")),
+            .with_bare_mid_turn(cfg.defaults.mid_turn.as_deref() == Some("bare"))
+            .with_max_steps(cfg.defaults.max_steps.unwrap_or(16)),
         session,
         compactor,
         snapshots,
@@ -2781,10 +2903,11 @@ async fn provider_from(name: &str, pc: &ProviderCfg) -> anyhow::Result<Arc<dyn P
         ),
     };
     let bearer = auth.bearer().await?;
+    let connect = pc.connect_timeout.map(std::time::Duration::from_secs);
 
     match pc.wire_api {
-        WireApi::ChatCompletions => Ok(Arc::new(
-            ChatCompletionsAdapter::new(
+        WireApi::ChatCompletions => {
+            let mut a = ChatCompletionsAdapter::new(
                 name,
                 pc.base_url.clone().unwrap_or_default(),
                 pc.model.clone().unwrap_or_default(),
@@ -2795,10 +2918,20 @@ async fn provider_from(name: &str, pc: &ProviderCfg) -> anyhow::Result<Arc<dyn P
                 top_p: pc.top_p,
                 max_tokens: pc.max_tokens,
                 reasoning_effort: pc.reasoning_effort.clone(),
-            }),
-        )),
-        WireApi::Responses => Ok(Arc::new(
-            ResponsesAdapter::new(
+            });
+            if let Some(d) = connect {
+                a = a.with_connect_timeout(d);
+            }
+            if let Some(on) = pc.send_reasoning {
+                a = a.with_send_reasoning(on);
+            }
+            if let Some(n) = pc.thinking_token_budget {
+                a = a.with_thinking_budget(n);
+            }
+            Ok(Arc::new(a))
+        }
+        WireApi::Responses => {
+            let mut a = ResponsesAdapter::new(
                 name,
                 pc.base_url.clone().unwrap_or_default(),
                 pc.model.clone().unwrap_or_default(),
@@ -2809,10 +2942,14 @@ async fn provider_from(name: &str, pc: &ProviderCfg) -> anyhow::Result<Arc<dyn P
                 top_p: pc.top_p,
                 max_tokens: pc.max_tokens,
                 reasoning_effort: pc.reasoning_effort.clone(),
-            }),
-        )),
-        WireApi::Anthropic => Ok(Arc::new(
-            AnthropicAdapter::new(
+            });
+            if let Some(d) = connect {
+                a = a.with_connect_timeout(d);
+            }
+            Ok(Arc::new(a))
+        }
+        WireApi::Anthropic => {
+            let mut a = AnthropicAdapter::new(
                 name,
                 pc.base_url.clone().unwrap_or_default(),
                 pc.model.clone().unwrap_or_default(),
@@ -2823,8 +2960,12 @@ async fn provider_from(name: &str, pc: &ProviderCfg) -> anyhow::Result<Arc<dyn P
                 top_p: pc.top_p,
                 max_tokens: pc.max_tokens,
                 reasoning_effort: pc.reasoning_effort.clone(),
-            }),
-        )),
+            });
+            if let Some(d) = connect {
+                a = a.with_connect_timeout(d);
+            }
+            Ok(Arc::new(a))
+        }
     }
 }
 
@@ -2964,6 +3105,9 @@ fn local_provider(base_url: String, model: Option<String>) -> ProviderCfg {
         reasoning_effort: None,
         context_window: None,
         vision: None,
+        connect_timeout: None,
+        send_reasoning: None,
+        thinking_token_budget: None,
     }
 }
 
@@ -3311,6 +3455,9 @@ fn onboard_cloud() -> anyhow::Result<Option<Config>> {
             reasoning_effort: None,
             context_window: None,
             vision: None,
+            connect_timeout: None,
+            send_reasoning: None,
+            thinking_token_budget: None,
         },
     );
     cfg.defaults.primary = key_name.to_string();

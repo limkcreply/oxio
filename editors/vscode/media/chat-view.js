@@ -48,6 +48,30 @@ function flashCopied(b) {
 }
 send.innerHTML = ICON_SEND;
 
+const recentEl = document.getElementById("recent");
+
+function ago(at) {
+  const m = Math.round((Date.now() - at) / 60000);
+  if (m < 1) return "just now";
+  if (m < 60) return `${m} min ago`;
+  const h = Math.round(m / 60);
+  return h < 24 ? `${h} h ago` : `${Math.round(h / 24)} d ago`;
+}
+
+function renderRecent(items) {
+  recentEl.textContent = "";
+  if (!items.length) return;
+  recentEl.appendChild(el("div", "recent-title", "Pick up where you left off"));
+  for (const s of items) {
+    const b = el("button", "recent-item");
+    b.type = "button";
+    b.appendChild(el("span", "recent-text", s.title));
+    b.appendChild(el("span", "recent-when", ago(s.at)));
+    b.addEventListener("click", () => vscode.postMessage({ type: "resume", id: s.id }));
+    recentEl.appendChild(b);
+  }
+}
+
 function syncWelcome() {
   welcome.hidden = log.childElementCount > 0;
 }
@@ -668,6 +692,21 @@ function handle(m) {
       mode = m.mode;
       renderMode();
       break;
+    case "model":
+      model = m.model || m.provider;
+      updateStatus();
+      note(`config changed → ${m.provider} · ${m.model}`);
+      break;
+    case "updated": {
+      endSteps();
+      const row = el("div", "item note updated", "oxio was updated. Reload to use the new version, this conversation carries on. ");
+      const b = el("button", "inline-btn", "Reload");
+      b.type = "button";
+      b.addEventListener("click", () => vscode.postMessage({ type: "reloadWindow" }));
+      row.appendChild(b);
+      add(row);
+      break;
+    }
     case "context":
       onContext(m);
       break;
@@ -697,6 +736,30 @@ function handle(m) {
       if (m.type === "user" || !busy) setBusy(true, m.at);
       break;
     }
+    case "recent":
+      renderRecent(m.items || []);
+      break;
+    case "history":
+      for (const h of m.messages || []) {
+        if (h.role === "user") {
+          const wrap = el("div", "item user-wrap");
+          const node = el("div", "user");
+          node.appendChild(el("div", "user-text", h.text));
+          wrap.appendChild(node);
+          add(wrap);
+        } else if (h.role === "assistant") {
+          endSteps();
+          const node = add(el("div", "item prose"));
+          node.innerHTML = markdown(h.text);
+          addCodeCopy(node);
+        } else {
+          note(h.text.split("\n")[0]);
+        }
+      }
+      if ((m.messages || []).length) note("Earlier conversation above. New messages continue it.");
+      prose = null;
+      syncWelcome();
+      break;
     case "tasks":
       tasks = (m.running || []).map((t) => ({ id: t.id, label: t.label, since: (m.at || Date.now()) - t.secs * 1000 }));
       renderTasks();

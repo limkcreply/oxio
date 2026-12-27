@@ -87,16 +87,59 @@ pub fn shared() -> Arc<CachingResolver> {
         .clone()
 }
 
-/// Bounds connection setup only, never the request: a local model may take minutes to
-/// generate, while a dead endpoint should say so in seconds.
-const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+const LOCAL_CONNECT: std::time::Duration = std::time::Duration::from_secs(8);
+const REMOTE_CONNECT: std::time::Duration = std::time::Duration::from_secs(30);
 
-pub fn client() -> reqwest::Client {
+pub fn connect_timeout_for(base_url: &str) -> std::time::Duration {
+    if is_local(base_url) {
+        LOCAL_CONNECT
+    } else {
+        REMOTE_CONNECT
+    }
+}
+
+pub(crate) fn is_local(url: &str) -> bool {
+    let authority = url
+        .split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    let host = host_only(authority)
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".local") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || (ip.segments()[0] & 0xfe00) == 0xfc00,
+        Err(_) => false,
+    }
+}
+
+pub fn client_with(connect: std::time::Duration) -> reqwest::Client {
     reqwest::Client::builder()
         .dns_resolver(shared())
-        .connect_timeout(CONNECT_TIMEOUT)
+        .connect_timeout(connect)
         .build()
         .unwrap_or_default()
+}
+
+/// Send, and try once more when the connection itself failed. A failed connect means
+/// nothing reached the server, so repeating it cannot run anything twice. A request that
+/// was sent and then failed is never repeated.
+pub async fn send(rb: reqwest::RequestBuilder) -> Result<reqwest::Response, reqwest::Error> {
+    let again = rb.try_clone();
+    match rb.send().await {
+        Err(e) if e.is_connect() => match again {
+            Some(again) => again.send().await,
+            None => Err(e),
+        },
+        other => other,
+    }
 }
 
 /// A bracketed IPv6 literal keeps its brackets, so its colons are not read as a port.
@@ -136,6 +179,15 @@ pub fn describe(e: &reqwest::Error, url: &str) -> String {
             "cannot resolve host '{}' - the name did not resolve on this machine, \
              so nothing was dialled. Check the name, or use the address directly.",
             host_only(host)
+        );
+    }
+    // A connect timeout is also a connect error, so it has to be told apart first, or a
+    // slow link is reported as a wrong port.
+    if e.is_connect() && (e.is_timeout() || detail.contains("timed out")) {
+        return format!(
+            "{host} did not accept a connection in time, after one retry - the server may be \
+             down or the link slow. For a slow link, raise connect_timeout (seconds) for this \
+             provider."
         );
     }
     if e.is_connect() {

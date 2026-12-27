@@ -58,11 +58,16 @@ impl AnthropicAdapter {
             model: model.into(),
             api_key,
             sampling: Sampling::default(),
-            http: crate::dns::client(),
+            http: crate::dns::client_with(crate::dns::connect_timeout_for(&base)),
         }
     }
 
     /// Attach per-provider sampling defaults.
+    pub fn with_connect_timeout(mut self, connect: std::time::Duration) -> Self {
+        self.http = crate::dns::client_with(connect);
+        self
+    }
+
     pub fn with_sampling(mut self, sampling: Sampling) -> Self {
         self.sampling = sampling;
         self
@@ -135,10 +140,9 @@ impl Provider for AnthropicAdapter {
     async fn complete(&self, req: Request, _ctx: &Ctx) -> Result<Response> {
         let body = self.build_body(&req, false);
         let rb = self.send_headers(self.http.post(self.endpoint()).json(&body));
-        let resp = rb
-            .send()
+        let resp = crate::dns::send(rb)
             .await
-            .map_err(|e| OxioError::Provider(e.to_string()))?;
+            .map_err(|e| OxioError::Provider(crate::dns::describe(&e, &self.endpoint())))?;
         if !resp.status().is_success() {
             let st = resp.status();
             let t = resp.text().await.unwrap_or_default();
@@ -166,7 +170,7 @@ impl Provider for AnthropicAdapter {
             if let Some(k) = &api_key {
                 rb = rb.header("x-api-key", k);
             }
-            let resp = rb.send().await.map_err(|e| OxioError::Provider(e.to_string()))?;
+            let resp = crate::dns::send(rb).await.map_err(|e| OxioError::Provider(crate::dns::describe(&e, &endpoint)))?;
             let status = resp.status();
             if !status.is_success() {
                 Err(OxioError::Provider(format!("http {status}")))?;

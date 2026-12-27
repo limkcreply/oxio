@@ -329,9 +329,10 @@ const ESC_CLEAR_WINDOW: Duration = Duration::from_millis(1000);
 struct SlashCmd {
     name: &'static str,
     args: &'static str,
-    #[allow(dead_code)]
     desc: &'static str,
 }
+
+const SLASH_MENU_MAX: usize = 8;
 
 const SLASH_CMDS: &[SlashCmd] = &[
     SlashCmd {
@@ -405,6 +406,24 @@ const SLASH_CMDS: &[SlashCmd] = &[
 /// or `None`. Used to highlight a valid command and show its argument hint.
 fn slash_exact(first_token: &str) -> Option<&'static SlashCmd> {
     SLASH_CMDS.iter().find(|c| c.name == first_token)
+}
+
+fn slash_menu(input: &str) -> Vec<&'static SlashCmd> {
+    let Some(typed) = input.strip_prefix('/') else {
+        return Vec::new();
+    };
+    if typed.contains(char::is_whitespace) {
+        return Vec::new();
+    }
+    let typed = typed.to_lowercase();
+    let starts = SLASH_CMDS
+        .iter()
+        .filter(|c| c.name.to_lowercase().starts_with(&typed));
+    let contains = SLASH_CMDS.iter().filter(|c| {
+        let n = c.name.to_lowercase();
+        !n.starts_with(&typed) && n.contains(&typed)
+    });
+    starts.chain(contains).collect()
 }
 
 /// Visual rows the input occupies when wrapped to `content_w` columns.
@@ -809,6 +828,9 @@ fn connect_cmd(rest: &str, current: &str) -> (Vec<String>, ConnectAction) {
                                 reasoning_effort: None,
                                 context_window: None,
                                 vision: None,
+                                connect_timeout: None,
+                                send_reasoning: None,
+                                thinking_token_budget: None,
                             },
                         );
                         match config::save(&cfg) {
@@ -868,6 +890,9 @@ fn connect_cmd(rest: &str, current: &str) -> (Vec<String>, ConnectAction) {
                         reasoning_effort: None,
                         context_window: None,
                         vision: None,
+                        connect_timeout: None,
+                        send_reasoning: None,
+                        thinking_token_budget: None,
                     };
                     let has_model = model.is_some();
                     cfg.providers.insert(name.to_string(), pc);
@@ -1151,6 +1176,8 @@ struct App {
     // the primary model after a turn when `suggest` is on. None = nothing to show.
     ghost: Option<String>,
     suggest: bool,
+    slash_sel: usize,
+    slash_closed: Option<String>,
     quit: bool,
 }
 
@@ -1165,6 +1192,17 @@ impl App {
                 .count()
         });
         in_turn + self.queued.len()
+    }
+
+    fn slash_menu(&self) -> Vec<&'static SlashCmd> {
+        if self.pending_pick.is_some()
+            || self.pending.is_some()
+            || self.pending_ask.is_some()
+            || self.slash_closed.as_deref() == Some(self.input.as_str())
+        {
+            return Vec::new();
+        }
+        slash_menu(&self.input)
     }
 
     fn dim() -> Style {
@@ -1395,6 +1433,8 @@ pub async fn run_tui(
         tasks: Some(ctl.tasks.clone()),
         draft: None,
         ghost: None,
+        slash_sel: 0,
+        slash_closed: None,
         suggest: cfg.defaults.suggestions.unwrap_or(false),
         quit: false,
     };
@@ -1598,6 +1638,8 @@ async fn event_loop(
 ) -> anyhow::Result<()> {
     let mut keys = EventStream::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(100));
+    let mut follow = config::load().ok().map(|c| crate::ConfigFollow::new(&c));
+    let mut binary = crate::BinaryWatch::new();
     // First press of the double-Esc composer-clear gesture (None = not armed).
     let mut last_esc: Option<std::time::Instant> = None;
     let mut vp_h = VIEWPORT_H;
@@ -1839,6 +1881,7 @@ async fn event_loop(
         };
         let want_h = (visual_rows as u16)
             .saturating_add(6)
+            .saturating_add(app.slash_menu().len().min(SLASH_MENU_MAX) as u16)
             .saturating_add(agent_panel_rows(&app.agents))
             .saturating_add(task_rows(app).len() as u16)
             .clamp(5, rows.saturating_sub(1).max(5));
@@ -1867,6 +1910,32 @@ async fn event_loop(
         tokio::select! {
             _ = ticker.tick() => {
                 if app.working.is_some() { app.tick = app.tick.wrapping_add(1); }
+                if let Some(f) = follow.as_mut() {
+                    match f.poll().await {
+                        Some(Ok((chain, name, model))) => {
+                            ctl.provider.set(chain);
+                            if name != app.provider || model != app.model {
+                                app.provider = name.clone();
+                                app.model = model.clone();
+                                resync_ctx_window(app, compactor).await;
+                                app.begin(Part::Note);
+                                app.push(format!("config changed → {name} · {model}"), App::dim());
+                            }
+                        }
+                        Some(Err(e)) => {
+                            app.begin(Part::Note);
+                            app.push(e, Style::default().fg(Color::Yellow));
+                        }
+                        None => {}
+                    }
+                }
+                if binary.replaced() {
+                    app.begin(Part::Note);
+                    app.push(
+                        "oxio was updated on disk. Quit and run `oxio --continue` to use it and keep this conversation",
+                        App::dim(),
+                    );
+                }
             }
             maybe_key = keys.next() => {
                 if matches!(maybe_key.as_ref(), Some(Ok(Event::FocusGained))) {
@@ -1967,6 +2036,46 @@ async fn event_loop(
                         && !k.modifiers.contains(KeyModifiers::CONTROL)
                     {
                         app.pending_ask_sel = None;
+                    }
+                    let menu = app.slash_menu();
+                    if !menu.is_empty() {
+                        let sel = app.slash_sel.min(menu.len() - 1);
+                        let take = |app: &mut App| {
+                            let c = menu[sel];
+                            app.input = format!("/{}{}", c.name, if c.args.is_empty() { "" } else { " " });
+                            app.cursor = app.input.len();
+                            app.slash_sel = 0;
+                        };
+                        match (k.code, k.modifiers) {
+                            (KeyCode::Up, _) => {
+                                app.slash_sel = sel.saturating_sub(1);
+                                continue;
+                            }
+                            (KeyCode::Down, _) => {
+                                app.slash_sel = (sel + 1).min(menu.len() - 1);
+                                continue;
+                            }
+                            (KeyCode::Tab, _) => {
+                                take(app);
+                                continue;
+                            }
+                            (KeyCode::Esc, _) => {
+                                app.slash_closed = Some(app.input.clone());
+                                continue;
+                            }
+                            (KeyCode::Enter, m) if !m.contains(KeyModifiers::ALT) => {
+                                let exact = app.input[1..] == *menu[sel].name;
+                                if !exact {
+                                    let needs_args = !menu[sel].args.is_empty();
+                                    take(app);
+                                    if needs_args {
+                                        continue;
+                                    }
+                                }
+                            }
+                            (KeyCode::Char(_) | KeyCode::Backspace, _) => app.slash_sel = 0,
+                            _ => {}
+                        }
                     }
                     match (k.code, k.modifiers) {
                         // Connect picker up: navigation keys act, Enter connects, Esc cancels,
@@ -2530,8 +2639,8 @@ async fn event_loop(
                                     "stop" => {
                                         let arg = text.split_whitespace().nth(1).unwrap_or("");
                                         let m = match (arg.parse::<u64>(), &app.tasks) {
-                                            (Ok(id), Some(t)) if t.stop(id) => format!("stopped task {id}"),
-                                            (Ok(id), _) => format!("no task {id}"),
+                                            (Ok(id), Some(t)) => t.stop(id).message(id),
+                                            (Ok(id), None) => format!("no task {id}"),
                                             _ => "usage: /stop <task number>".to_string(),
                                         };
                                         app.push(m, App::dim());
@@ -3098,6 +3207,9 @@ fn draw(f: &mut ratatui::Frame, app: &App) {
     let agents_h = agent_panel_rows(&app.agents).min(area.height.saturating_sub(input_h + 4));
     let tasks = task_rows(app);
     let tasks_h = (tasks.len() as u16).min(area.height.saturating_sub(input_h + agents_h + 4));
+    let menu = app.slash_menu();
+    let menu_h = (menu.len().min(SLASH_MENU_MAX) as u16)
+        .min(area.height.saturating_sub(input_h + agents_h + tasks_h + 4));
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -3113,8 +3225,33 @@ fn draw(f: &mut ratatui::Frame, app: &App) {
             Constraint::Length(input_h),  // framed composer
             Constraint::Length(tasks_h),  // background tasks running (0 when none)
             Constraint::Length(1),        // status bar
+            Constraint::Length(menu_h),   // `/` command menu (0 when closed)
         ])
         .split(area);
+    if menu_h > 0 {
+        let sel = app.slash_sel.min(menu.len() - 1);
+        let win = menu_h as usize;
+        let off = (sel + 1).saturating_sub(win);
+        let name_w = SLASH_CMDS.iter().map(|c| c.name.len()).max().unwrap_or(8) + 2;
+        let rows: Vec<Line> = menu
+            .iter()
+            .enumerate()
+            .skip(off)
+            .take(win)
+            .map(|(i, c)| {
+                let name = format!("/{:<name_w$}", c.name);
+                if i == sel {
+                    Line::styled(format!("▸ {name}{}", c.desc), user_hl())
+                } else {
+                    Line::from(vec![
+                        Span::raw(format!("  {name}")),
+                        Span::styled(c.desc, App::dim()),
+                    ])
+                }
+            })
+            .collect();
+        f.render_widget(Paragraph::new(rows), chunks[7]);
+    }
     if tasks_h > 0 {
         f.render_widget(Paragraph::new(tasks), chunks[5]);
     }

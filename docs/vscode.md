@@ -10,13 +10,16 @@ If the chat cannot find oxio, set `oxio.path` to the binary.
 
 The oxio icon in the editor title bar opens the chat. It starts `oxio --stream-json` in the open folder with your config: same providers, MCP servers, skills, agents and memory as the terminal.
 
-- Messages typed while oxio works are queued.
-- File changes show as an approval card with the diff.
+- A message typed while oxio works joins that turn before its next step. A message with attached files waits and goes out when the turn ends.
+- Attach files with the paperclip, by dragging from Finder, File Explorer or the VS Code sidebar while holding Shift, or by pasting. Images, PDF, Word, spreadsheets and text files, up to 10 per message.
+- File changes show as an approval card with the diff. The mode label under the input box, or Shift+Tab, switches between Manual and Auto (see permissions).
+- Background tasks and agents are listed under the input box while they run, each with a Stop button.
 - Text selected in the editor goes with the next message.
-- `+` starts a new chat.
+- The welcome screen lists recent conversations in this folder. Pick one to continue it.
+- After Developer: Reload Window the chat continues the conversation it had. `+` starts a new chat instead.
 - `/` commands are not available; use the terminal UI for them.
 
-The chat's oxio process reads the binary and config when it starts. After `oxio update`, run Developer: Reload Window.
+Changes to the provider or model in `config.toml` apply while the chat runs, from the next model call on, and the model label under the input updates. After `oxio update` the chat shows a Reload button: reloading picks up the new version and the conversation carries on.
 
 ## Terminal companion
 

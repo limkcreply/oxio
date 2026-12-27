@@ -10,6 +10,8 @@ oxio --stream-json --approval accept
 |---|---|---|
 | `--approval` | `prompt` (default), `accept`, `deny` | how writes and commands are approved. Overrides `approval` in `[defaults]` |
 | `--mid-turn` | `wrap` (default), `bare` | how a message sent during a turn reaches the model. Overrides `mid_turn` in `[defaults]` |
+| `--continue` | | continue the latest conversation in this folder |
+| `--resume <id>` | session id | continue that conversation, from any folder. An id is required here |
 
 Both flags apply to this run only and are never written to `config.toml`. They work the same in the terminal UI and in one-shot mode (`oxio "prompt"`).
 
@@ -45,9 +47,10 @@ Both flags apply to this run only and are never written to `config.toml`. They w
 | `approval` | `id`, `tool`, `summary`, `diff` | a call needs a yes or no. Reply with `approve`. Only sent in `prompt` mode |
 | `question` | `id`, `question`, `options` | the model asks you something. Reply with `answer` |
 | `user_arrived` | `text` | a message sent during a turn has just reached the model |
+| `history` | `messages`: list of `role` (`user`, `assistant`, `notice`), `text` | the earlier conversation, sent once after `ready` when started with `--continue` or `--resume` |
 | `tasks` | `running`: list of `id`, `label`, `secs` | the background tasks still running. Sent whenever that list changes, empty when none are left |
 | `task_done` | `id`, `label`, `line` | a background task finished. oxio tells the model at its next step, or starts a turn if none is running |
-| `turn_end` | `error` (string or null) | the turn finished |
+| `turn_end` | `error` (string or null), `stop` | the turn finished. `stop` says why: `done`, `step_limit` (it ran out of model calls, see `max_steps`), `cancelled` or `error` |
 | `error` | `message` | a bad input line, or a session that could not start |
 
 ## Messages during a turn

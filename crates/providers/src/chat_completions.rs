@@ -32,6 +32,8 @@ pub struct ChatCompletionsAdapter {
     model: String,
     api_key: Option<String>,
     sampling: Sampling,
+    send_reasoning: bool,
+    thinking_budget: Option<u32>,
     http: reqwest::Client,
 }
 
@@ -51,13 +53,30 @@ impl ChatCompletionsAdapter {
             model: model.into(),
             api_key,
             sampling: Sampling::default(),
-            http: crate::dns::client(),
+            send_reasoning: crate::dns::is_local(&base),
+            thinking_budget: None,
+            http: crate::dns::client_with(crate::dns::connect_timeout_for(&base)),
         }
     }
 
     /// Attach per-provider sampling defaults (model-class-aware).
+    pub fn with_connect_timeout(mut self, connect: std::time::Duration) -> Self {
+        self.http = crate::dns::client_with(connect);
+        self
+    }
+
     pub fn with_sampling(mut self, sampling: Sampling) -> Self {
         self.sampling = sampling;
+        self
+    }
+
+    pub fn with_send_reasoning(mut self, on: bool) -> Self {
+        self.send_reasoning = on;
+        self
+    }
+
+    pub fn with_thinking_budget(mut self, tokens: u32) -> Self {
+        self.thinking_budget = Some(tokens);
         self
     }
 
@@ -68,7 +87,7 @@ impl ChatCompletionsAdapter {
     fn build_body(&self, req: &Request, stream: bool) -> Value {
         let messages: Vec<Value> = coalesce_system(&req.messages)
             .iter()
-            .map(msg_to_oai)
+            .map(|m| msg_to_oai(m, self.send_reasoning))
             .collect();
         let mut body = json!({
             "model": self.model,
@@ -104,6 +123,9 @@ impl ChatCompletionsAdapter {
         // model keeps its own default. Thinking then returns in `reasoning_content`.
         if let Some(on) = req.params.thinking {
             body["chat_template_kwargs"] = json!({ "enable_thinking": on });
+        }
+        if let Some(n) = self.thinking_budget {
+            body["thinking_token_budget"] = n.into();
         }
         if stream {
             body["stream_options"] = json!({ "include_usage": true });
@@ -145,8 +167,7 @@ impl Provider for ChatCompletionsAdapter {
         if let Some(k) = &self.api_key {
             rb = rb.bearer_auth(k);
         }
-        let resp = rb
-            .send()
+        let resp = crate::dns::send(rb)
             .await
             .map_err(|e| OxioError::Provider(crate::dns::describe(&e, &self.endpoint())))?;
         if !resp.status().is_success() {
@@ -176,7 +197,7 @@ impl Provider for ChatCompletionsAdapter {
             if let Some(k) = &api_key {
                 rb = rb.bearer_auth(k);
             }
-            let resp = rb.send().await.map_err(|e| OxioError::Provider(crate::dns::describe(&e, &endpoint)))?;
+            let resp = crate::dns::send(rb).await.map_err(|e| OxioError::Provider(crate::dns::describe(&e, &endpoint)))?;
             let status = resp.status();
             // On error, consume the body so the reason surfaces - a single-flight local
             // server (one model loaded at a time) returns its "busy / reloading" or
@@ -238,7 +259,7 @@ impl Provider for ChatCompletionsAdapter {
                         Some(d) => d,
                         None => continue,
                     };
-                    if let Some(r) = delta.get("reasoning_content").and_then(|x| x.as_str()) {
+                    if let Some(r) = reasoning_of(delta) {
                         if !r.is_empty() {
                             think.push_str(r);
                             yield StreamEvent::ThinkingDelta(r.to_string());
@@ -394,7 +415,13 @@ fn coalesce_system(msgs: &[Message]) -> Vec<Message> {
     out
 }
 
-fn msg_to_oai(m: &Message) -> Value {
+fn reasoning_of(v: &Value) -> Option<&str> {
+    v.get("reasoning_content")
+        .or_else(|| v.get("reasoning"))
+        .and_then(|x| x.as_str())
+}
+
+fn msg_to_oai(m: &Message, send_reasoning: bool) -> Value {
     let role = match m.role {
         Role::System => "system",
         Role::User => "user",
@@ -431,6 +458,12 @@ fn msg_to_oai(m: &Message) -> Value {
             .into();
     } else {
         o["content"] = content_value(m, &text);
+    }
+    if send_reasoning && m.role == Role::Assistant {
+        let thinking = m.thinking();
+        if !thinking.is_empty() {
+            o["reasoning_content"] = json!(thinking);
+        }
     }
     o
 }
@@ -490,7 +523,7 @@ fn parse_response(v: &Value) -> Result<Response> {
         .ok_or_else(|| OxioError::Provider("choice had no message".into()))?;
     let raw = m.get("content").and_then(|x| x.as_str()).unwrap_or("");
     let mut think = String::new();
-    if let Some(r) = m.get("reasoning_content").and_then(|x| x.as_str()) {
+    if let Some(r) = reasoning_of(m) {
         think.push_str(r);
     }
     let mut answer = String::new();

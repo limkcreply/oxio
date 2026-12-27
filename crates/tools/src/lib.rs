@@ -1635,13 +1635,107 @@ fn format_exec(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> String {
     body
 }
 
-/// Spawn a foreground process, wait, and return its output (piped, capped,
-/// killed-on-drop so the kernel's `guard()` cancels it). Shared by bash + worktree.
+/// Every shell command oxio starts runs in its own process group, so stopping it, a
+/// timeout, a cancel or oxio exiting ends the whole tree. `kill_on_drop` alone ends only the
+/// shell: with `cd x && python app.py` python is the shell's child and would survive.
+mod procgroup {
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+
+    static LIVE: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+
+    pub fn isolate(cmd: &mut tokio::process::Command) {
+        #[cfg(unix)]
+        cmd.process_group(0);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0000_0200); // CREATE_NEW_PROCESS_GROUP
+    }
+
+    pub fn track(pid: u32) {
+        LIVE.lock().unwrap().insert(pid);
+    }
+
+    pub fn kill(pid: u32) {
+        #[cfg(unix)]
+        let _ = std::process::Command::new("kill")
+            .args(["-9", "--", &format!("-{pid}")])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        #[cfg(windows)]
+        let _ = std::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+
+    pub fn alive(pid: u32) -> bool {
+        #[cfg(unix)]
+        return std::process::Command::new("kill")
+            .args(["-0", "--", &format!("-{pid}")])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        #[cfg(windows)]
+        return std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()));
+    }
+
+    pub fn kill_and_confirm(pid: u32) -> bool {
+        kill(pid);
+        for _ in 0..30 {
+            if !alive(pid) {
+                LIVE.lock().unwrap().remove(&pid);
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        false
+    }
+
+    pub fn kill_all() {
+        let pids: Vec<u32> = std::mem::take(&mut *LIVE.lock().unwrap())
+            .into_iter()
+            .collect();
+        for pid in pids {
+            kill(pid);
+        }
+    }
+
+    pub struct Guard(pub Option<u32>);
+
+    impl Guard {
+        pub fn disarm(&mut self) {
+            if let Some(pid) = self.0.take() {
+                LIVE.lock().unwrap().remove(&pid);
+            }
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0.take() {
+                kill(pid);
+                LIVE.lock().unwrap().remove(&pid);
+            }
+        }
+    }
+}
+
+pub fn stop_all_processes() {
+    procgroup::kill_all();
+}
+
 async fn exec_foreground(mut cmd: tokio::process::Command, who: &str, cue: EmptyCue) -> ToolOutput {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    procgroup::isolate(&mut cmd);
     // Foreground safety net: a command that never returns (a server, a hung process) would
     // otherwise block the turn forever. Cap the wait; on timeout the child is dropped and
     // kill_on_drop kills it, freeing the agent with a pointer to `background:true`.
@@ -1652,7 +1746,17 @@ async fn exec_foreground(mut cmd: tokio::process::Command, who: &str, cue: Empty
     match cmd.spawn() {
         Err(e) => ToolOutput::error(format!("{who}: failed to start: {e}")),
         Ok(child) => {
-            match tokio::time::timeout(Duration::from_secs(secs), child.wait_with_output()).await {
+            // Dropped with the future on a cancel, or at the end of this arm on a timeout.
+            let mut group = procgroup::Guard(child.id());
+            if let Some(pid) = child.id() {
+                procgroup::track(pid);
+            }
+            let waited =
+                tokio::time::timeout(Duration::from_secs(secs), child.wait_with_output()).await;
+            if matches!(waited, Ok(Ok(_))) {
+                group.disarm();
+            }
+            match waited {
                 Err(_) => ToolOutput::error(format!(
                 "{who}: no result after {secs}s, so it was stopped. For a long-running process \
                  (dev server, watch, tail -f) run it with background:true and read it with \
@@ -1742,6 +1846,27 @@ struct BgTask {
     done: Arc<AtomicBool>,
     abort: tokio::task::AbortHandle,
     started: std::time::Instant,
+    group: Option<u32>,
+    stopped: AtomicBool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StopOutcome {
+    Stopped,
+    AlreadyFinished,
+    NoSuchTask,
+    StillRunning(String),
+}
+
+impl StopOutcome {
+    pub fn message(&self, id: u64) -> String {
+        match self {
+            StopOutcome::Stopped => format!("stopped task {id}"),
+            StopOutcome::AlreadyFinished => format!("task {id} had already finished"),
+            StopOutcome::NoSuchTask => format!("no task {id}"),
+            StopOutcome::StillRunning(what) => format!("task {id} could not be stopped: {what}"),
+        }
+    }
 }
 
 impl Tasks {
@@ -1754,17 +1879,30 @@ impl Tasks {
         *self.finished.lock().unwrap() = Some(tx);
     }
 
-    /// Stop a task: its future is dropped, so a running command is killed (`kill_on_drop`)
-    /// and a sub-agent's model call is cancelled. A stopped task sends no `TaskDone`.
-    pub fn stop(&self, id: u64) -> bool {
-        match self.map.lock().unwrap().get(&id) {
-            Some(t) => {
-                t.abort.abort();
-                t.done.store(true, Ordering::SeqCst);
-                true
+    pub fn stop(&self, id: u64) -> StopOutcome {
+        let (group, label) = {
+            let map = self.map.lock().unwrap();
+            let Some(t) = map.get(&id) else {
+                return StopOutcome::NoSuchTask;
+            };
+            if t.done.load(Ordering::SeqCst) {
+                return StopOutcome::AlreadyFinished;
             }
-            None => false,
+            t.abort.abort();
+            (t.group, t.cmd.clone())
+        };
+        if let Some(pid) = group {
+            if !procgroup::kill_and_confirm(pid) {
+                return StopOutcome::StillRunning(format!(
+                    "processes of `{label}` (process group {pid}) are still running"
+                ));
+            }
         }
+        if let Some(t) = self.map.lock().unwrap().get(&id) {
+            t.stopped.store(true, Ordering::SeqCst);
+            t.done.store(true, Ordering::SeqCst);
+        }
+        StopOutcome::Stopped
     }
 
     /// Tasks still running, oldest first: id, label, seconds since start.
@@ -1822,6 +1960,8 @@ impl Tasks {
                 done,
                 abort: handle.abort_handle(),
                 started: std::time::Instant::now(),
+                group: None,
+                stopped: AtomicBool::new(false),
             },
         );
         id
@@ -1837,10 +1977,16 @@ impl Tasks {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        procgroup::isolate(&mut cmd);
         if let Some(d) = cwd {
             cmd.current_dir(d);
         }
         let child = cmd.spawn().map_err(|e| e.to_string())?;
+        // Tracked until oxio exits: a finished shell can leave children behind in its group.
+        let group = child.id();
+        if let Some(pid) = group {
+            procgroup::track(pid);
+        }
         let output = Arc::new(Mutex::new(String::new()));
         let done = Arc::new(AtomicBool::new(false));
         let (o, d) = (output.clone(), done.clone());
@@ -1863,6 +2009,8 @@ impl Tasks {
                 done,
                 abort: handle.abort_handle(),
                 started: std::time::Instant::now(),
+                group,
+                stopped: AtomicBool::new(false),
             },
         );
         Ok(id)
@@ -2139,10 +2287,14 @@ impl Tool for TaskStop {
             Some(i) => i,
             None => return Ok(ToolOutput::error("task_stop: missing integer 'id'")),
         };
-        if self.tasks.stop(id) {
-            Ok(ToolOutput::ok(format!("stopped task {id}")))
-        } else {
-            Ok(ToolOutput::error(format!("task_stop: no task {id}")))
+        let outcome = self.tasks.stop(id);
+        match outcome {
+            StopOutcome::Stopped | StopOutcome::AlreadyFinished => {
+                Ok(ToolOutput::ok(outcome.message(id)))
+            }
+            StopOutcome::NoSuchTask | StopOutcome::StillRunning(_) => Ok(ToolOutput::error(
+                format!("task_stop: {}", outcome.message(id)),
+            )),
         }
     }
 }
