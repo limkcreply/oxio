@@ -855,6 +855,7 @@ pub struct LiveControls {
     /// Thinking mode, read by `ThinkingToggle` each turn: 0 = auto (model default,
     /// send nothing), 1 = force on, 2 = force off. `/think` writes it.
     pub thinking: Arc<std::sync::atomic::AtomicU8>,
+    pub effort: Arc<std::sync::Mutex<Option<String>>>,
     /// Live per-server MCP state (connecting / ready / failed).
     pub mcp_state: McpState,
     /// Background tasks (`bash background:true`, `swarm`, `wake_after`). A front end that
@@ -867,8 +868,29 @@ pub struct LiveControls {
 
 /// `PreModel` transformer that applies the runtime thinking toggle to the turn's
 /// params. Auto (0) leaves `None` so the model keeps its own default (no flag sent).
+pub const EFFORT_LEVELS: &[&str] = &["off", "low", "medium", "high", "max"];
+
+pub fn set_effort(
+    slot: &std::sync::Mutex<Option<String>>,
+    arg: &str,
+) -> std::result::Result<String, String> {
+    let arg = arg.trim().to_lowercase();
+    let next = match arg.as_str() {
+        "default" => None,
+        a if EFFORT_LEVELS.contains(&a) => Some(a.to_string()),
+        _ => return Err("effort is off, low, medium, high, max or default".to_string()),
+    };
+    *slot.lock().unwrap() = next.clone();
+    Ok(match next {
+        Some(l) => format!("effort \u{2192} {l}, from the next model call"),
+        None => "effort \u{2192} default (the setting in config.toml), from the next model call"
+            .to_string(),
+    })
+}
+
 struct ThinkingToggle {
     flag: Arc<std::sync::atomic::AtomicU8>,
+    effort: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 #[async_trait]
@@ -883,6 +905,9 @@ impl oxio_core::Transformer for ThinkingToggle {
                 1 => state.params.thinking = Some(true),
                 2 => state.params.thinking = Some(false),
                 _ => {}
+            }
+            if let Some(e) = self.effort.lock().unwrap().clone() {
+                state.params.reasoning_effort = Some(e);
             }
         }
         Ok(())
@@ -1369,10 +1394,12 @@ pub async fn build_kernel(
     // Runtime thinking toggle (auto/on/off), applied to each turn's params by a
     // PreModel transformer; the UI flips it via `/think`. See `LiveControls`.
     let thinking = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let effort = Arc::new(std::sync::Mutex::new(None));
     reg.add_transformer(
         Hook::PreModel,
         Arc::new(ThinkingToggle {
             flag: thinking.clone(),
+            effort: effort.clone(),
         }),
     );
 
@@ -1831,6 +1858,7 @@ context in `task`."
         LiveControls {
             provider: swap,
             thinking,
+            effort,
             mcp_state,
             tasks: bg_tasks,
             #[cfg(feature = "mcp")]

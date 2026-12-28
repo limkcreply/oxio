@@ -32,6 +32,7 @@ Both flags apply to this run only and are never written to `config.toml`. They w
 | `cancel` | none | stop the running turn |
 | `stop` | `id` | stop a background task or agent, by the id from `tasks` |
 | `mode` | `mode`: `manual` or `auto` | switch approval for the rest of the session, from the next action on. Not available when the session runs with `deny` |
+| `effort` | `level`: `off`, `low`, `medium`, `high`, `max` or `default` | how hard the model thinks, from the next model call. `default` goes back to `reasoning_effort` in config.toml. Answered with a `notice`, or an `error` for an unknown level |
 
 ## Output
 

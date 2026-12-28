@@ -351,6 +351,11 @@ const SLASH_CMDS: &[SlashCmd] = &[
         desc: "Toggle model thinking/reasoning",
     },
     SlashCmd {
+        name: "effort",
+        args: "off|low|medium|high|max|default",
+        desc: "Set how hard the model thinks",
+    },
+    SlashCmd {
         name: "remember",
         args: "[global] <fact>",
         desc: "Save a durable fact to memory",
@@ -2605,6 +2610,17 @@ async fn event_loop(
                                             _ => app.push("usage: /think on|off|auto".to_string(), App::dim()),
                                         }
                                     }
+                                    "effort" => {
+                                        let rest = cmd.split_once(char::is_whitespace).map(|(_, r)| r.trim()).unwrap_or("");
+                                        if rest.is_empty() {
+                                            let cur = ctl.effort.lock().unwrap().clone().unwrap_or_else(|| "default".to_string());
+                                            app.push(format!("effort is {cur} · /effort off|low|medium|high|max|default"), App::dim());
+                                        } else {
+                                            match crate::set_effort(&ctl.effort, rest) {
+                                                Ok(m) | Err(m) => app.push(m, App::dim()),
+                                            }
+                                        }
+                                    }
                                     "help" | "h" => {
                                         // Per-command education: each command with a
                                         // one-line "what it delivers". Commands that take arguments print
@@ -2614,6 +2630,7 @@ async fn event_loop(
                                             "  /model      arrow-pick a model to connect (bare /model); sub-verbs: list/add/remove/cloud/scan/models/ctx",
                                             "  /mcp        manage MCP servers: /mcp (list) · /mcp add <name> <url|command…> · /mcp connect/remove <name>",
                                             "  /think        toggle model thinking/reasoning: /think on | off | auto",
+                                            "  /effort       how hard the model thinks: /effort off | low | medium | high | max | default",
                                             "  /remember     save a durable fact to memory: /remember <fact>  (·/remember global for user-wide)",
                                             "  /compact      summarize the session now to reclaim context budget",
                                             "  /undo         revert the last file write a tool made",

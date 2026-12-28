@@ -216,11 +216,17 @@ pub async fn run_stream_json(
     let mut follow = crate::ConfigFollow::new(cfg);
     let mut binary = crate::BinaryWatch::new();
     let (approver, auto) = crate::approver_for(cfg, approver);
-    let (kernel, tasks, session, slot) =
+    let (kernel, tasks, session, slot, effort) =
         match crate::build_kernel(cfg, approver, Some(ask_tx), None).await {
             Ok((kernel, session, _, _, ctl)) => {
                 ctl.tasks.on_finished(task_tx);
-                (Arc::new(kernel), ctl.tasks, session, ctl.provider)
+                (
+                    Arc::new(kernel),
+                    ctl.tasks,
+                    session,
+                    ctl.provider,
+                    ctl.effort,
+                )
             }
             Err(e) => {
                 let _ = out.send(json!({"type": "error", "message": e.to_string()}));
@@ -350,6 +356,13 @@ pub async fn run_stream_json(
                             let _ = out.send(json!({"type": "error", "message": "mode must be manual or auto"}));
                         }
                     },
+                    "effort" => {
+                        let level = msg["level"].as_str().unwrap_or("default");
+                        let _ = out.send(match crate::set_effort(&effort, level) {
+                            Ok(text) => json!({"type": "notice", "level": "info", "text": text}),
+                            Err(e) => json!({"type": "error", "message": e}),
+                        });
+                    }
                     "stop" => {
                         let id = msg["id"].as_u64().unwrap_or(0);
                         let outcome = tasks.stop(id);

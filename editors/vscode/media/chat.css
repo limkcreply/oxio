@@ -626,6 +626,38 @@ button.secondary:hover {
   padding: 0 12px 10px;
 }
 
+#palette {
+  margin-bottom: 4px;
+  padding: 4px 0;
+  border-radius: 8px;
+  background: var(--vscode-quickInput-background, var(--vscode-editorWidget-background));
+  border: 1px solid var(--vscode-widget-border, transparent);
+}
+
+#palette .cmd {
+  display: flex;
+  gap: 8px;
+  padding: 3px 10px;
+  cursor: pointer;
+}
+
+#palette .cmd.selected {
+  background: var(--vscode-quickInputList-focusBackground, var(--vscode-list-activeSelectionBackground));
+  color: var(--vscode-quickInputList-focusForeground, var(--vscode-list-activeSelectionForeground));
+}
+
+#palette .cmd-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#palette .cmd-group {
+  opacity: 0.6;
+}
+
 .box {
   border-radius: 8px;
   background: var(--vscode-input-background);

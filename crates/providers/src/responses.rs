@@ -94,7 +94,12 @@ impl ResponsesAdapter {
         // A reasoning model takes `reasoning.effort` and ignores temperature/top_p;
         // a standard model takes temperature/top_p. `max_output_tokens` applies to both.
         let s = &self.sampling;
-        if let Some(effort) = &s.reasoning_effort {
+        if let Some(effort) = req
+            .params
+            .reasoning_effort
+            .as_ref()
+            .or(s.reasoning_effort.as_ref())
+        {
             body["reasoning"] = json!({ "effort": effort });
         } else {
             if let Some(t) = req.params.temperature.or(s.temperature) {

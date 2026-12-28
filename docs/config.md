@@ -42,7 +42,7 @@ Never in `config.toml`. A provider's API key is read from `OXIO_<PROVIDER>_API_K
 | `base_url` | endpoint, e.g. `http://localhost:11434/v1` |
 | `model` | model id |
 | `auth` | `none`, `api_key` or `oauth` |
-| `temperature`, `top_p`, `max_tokens`, `reasoning_effort` | sampling; omitted = model default |
+| `temperature`, `top_p`, `max_tokens`, `reasoning_effort` | sampling; omitted = model default. `/effort` in the terminal, or Effort in the VS Code `/` menu, changes `reasoning_effort` for the running session |
 | `context_window` | tokens; compaction triggers at 90% |
 | `connect_timeout` | seconds to wait for the endpoint to accept a connection, default 8 for this machine and the LAN, 30 for anything else. A failed connect is retried once. Never limits how long a reply takes |
 | `send_reasoning` | `true` / `false`: send the model's reasoning back with its earlier replies (as `reasoning_content`), so it keeps its own thinking between tool calls. Default on for this machine and the LAN, off for anything else, since some hosted APIs reject the field. `chat_completions` only |

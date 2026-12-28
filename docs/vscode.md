@@ -17,6 +17,7 @@ The oxio icon in the editor title bar opens the chat. It starts `oxio --stream-j
 - Text selected in the editor goes with the next message.
 - The welcome screen lists recent conversations in this folder. Pick one to continue it.
 - After Developer: Reload Window the chat continues the conversation it had. `+` starts a new chat instead.
+- Type `/` in the input box for commands: attach a file, new chat, switch approval mode, thinking effort, open config.toml, help docs, report a problem. Keep typing to filter, arrows to move, Enter or Tab to run, Esc to close.
 - `/` commands are not available; use the terminal UI for them.
 
 Changes to the provider or model in `config.toml` apply while the chat runs, from the next model call on, and the model label under the input updates. After `oxio update` the chat shows a Reload button: reloading picks up the new version and the conversation carries on.

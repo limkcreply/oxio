@@ -18,6 +18,7 @@ machine with your own config and models, in the folder you have open.
 - A message typed while oxio works joins that turn before its next step.
 - Each answer can be copied or opened in an editor as markdown.
 - The `+` button in the panel starts a new chat.
+- Type `/` in the input box for commands such as attach a file, new chat, approval mode and open config.toml.
 
 If VS Code cannot find oxio, set `oxio.path` to the binary.
 

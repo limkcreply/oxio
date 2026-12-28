@@ -947,7 +947,99 @@ document.getElementById("composer").addEventListener("submit", (e) => {
 
 input.addEventListener("input", grow);
 
+const palette = document.getElementById("palette");
+const REPO = "https://github.com/limkcreply/oxio";
+const COMMANDS = [
+  { name: "attach", label: "Attach file", group: "Context", run: () => vscode.postMessage({ type: "pickFiles" }) },
+  { name: "new", label: "New chat", group: "Context", run: () => vscode.postMessage({ type: "new" }) },
+  {
+    name: "mode",
+    label: () => (mode === "auto" ? "Switch to Manual approval" : "Switch to Auto approval"),
+    group: "Approval",
+    when: () => mode === "manual" || mode === "auto",
+    run: toggleMode,
+  },
+  ...["off", "low", "medium", "high", "max", "default"].map((level) => ({
+    name: "effort",
+    label: `Effort: ${level}`,
+    group: "Effort",
+    run: () => vscode.postMessage({ type: "setEffort", level }),
+  })),
+  { name: "config", label: "Open config.toml", group: "Settings", run: () => vscode.postMessage({ type: "openConfig" }) },
+  { name: "help", label: "Help docs", group: "Support", run: () => vscode.postMessage({ type: "openExternal", url: `${REPO}/tree/main/docs` }) },
+  { name: "report", label: "Report a problem", group: "Support", run: () => vscode.postMessage({ type: "openExternal", url: `${REPO}/issues/new` }) },
+];
+let paletteSel = 0;
+let paletteClosedOn = null;
+
+function labelOf(c) {
+  return typeof c.label === "function" ? c.label() : c.label;
+}
+
+function paletteMatches() {
+  const v = input.value;
+  if (!v.startsWith("/") || /\s/.test(v) || v === paletteClosedOn) return [];
+  const q = v.slice(1).toLowerCase();
+  const live = COMMANDS.filter((c) => !c.when || c.when());
+  const keys = (c) => [c.name, labelOf(c).toLowerCase()];
+  const starts = live.filter((c) => keys(c).some((s) => s.startsWith(q)));
+  const contains = live.filter((c) => !starts.includes(c) && keys(c).some((s) => s.includes(q)));
+  return [...starts, ...contains];
+}
+
+function renderPalette() {
+  const items = paletteMatches();
+  palette.hidden = items.length === 0;
+  palette.textContent = "";
+  paletteSel = Math.min(paletteSel, Math.max(items.length - 1, 0));
+  items.forEach((c, i) => {
+    const row = el("div", i === paletteSel ? "cmd selected" : "cmd");
+    row.setAttribute("role", "option");
+    row.appendChild(el("span", "cmd-label", labelOf(c)));
+    row.appendChild(el("span", "cmd-group", c.group));
+    row.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      runPalette(c);
+    });
+    palette.appendChild(row);
+  });
+}
+
+function runPalette(c) {
+  input.value = "";
+  paletteSel = 0;
+  paletteClosedOn = null;
+  grow();
+  renderPalette();
+  c.run();
+}
+
+function paletteKey(e) {
+  if (palette.hidden) return false;
+  const items = paletteMatches();
+  if (!items.length) return false;
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    paletteSel = (paletteSel + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length;
+    renderPalette();
+  } else if ((e.key === "Enter" && !e.shiftKey && !e.isComposing) || (e.key === "Tab" && !e.shiftKey)) {
+    runPalette(items[paletteSel]);
+  } else if (e.key === "Escape") {
+    paletteClosedOn = input.value;
+    renderPalette();
+  } else {
+    return false;
+  }
+  e.preventDefault();
+  return true;
+}
+
+input.addEventListener("input", () => {
+  paletteSel = 0;
+  renderPalette();
+});
+
 input.addEventListener("keydown", (e) => {
+  if (paletteKey(e)) return;
   if (e.key === "Tab" && e.shiftKey) {
     e.preventDefault();
     toggleMode();

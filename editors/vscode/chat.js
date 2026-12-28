@@ -338,6 +338,9 @@ class ChatProvider {
       case "setMode":
         this.send({ type: "mode", mode: m.mode === "auto" ? "auto" : "manual" });
         break;
+      case "setEffort":
+        this.send({ type: "effort", level: String(m.level || "default") });
+        break;
       case "stopTask":
         this.send({ type: "stop", id: Number(m.id) });
         break;
@@ -360,6 +363,16 @@ class ChatProvider {
         break;
       case "openExternal":
         if (/^https?:\/\//.test(m.url || "")) vscode.env.openExternal(vscode.Uri.parse(m.url));
+        break;
+      case "openConfig":
+        cp.execFile(oxioCommand(), ["config", "path"], (err, out) => {
+          const file = String(out || "").trim();
+          if (err || !file || !fs.existsSync(file)) {
+            vscode.window.showInformationMessage("oxio: no config.toml yet. Run oxio once in a terminal to create it.");
+            return;
+          }
+          vscode.window.showTextDocument(vscode.Uri.file(file), { preview: false });
+        });
         break;
     }
   }
@@ -420,6 +433,7 @@ class ChatProvider {
 </div>
 <form id="composer">
   <div id="queue"></div>
+  <div id="palette" role="listbox" hidden></div>
   <div class="box">
     <div id="attachments"></div>
     <textarea id="input" rows="1" placeholder="Ask oxio…"></textarea>

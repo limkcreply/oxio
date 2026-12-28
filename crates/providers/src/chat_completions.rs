@@ -101,7 +101,12 @@ impl ChatCompletionsAdapter {
         // reasoning models take `reasoning_effort` and IGNORE temperature/top_p;
         // standard models take temperature/top_p. max_tokens applies to both.
         let s = &self.sampling;
-        if let Some(effort) = &s.reasoning_effort {
+        if let Some(effort) = req
+            .params
+            .reasoning_effort
+            .as_ref()
+            .or(s.reasoning_effort.as_ref())
+        {
             body["reasoning_effort"] = effort.clone().into();
         } else {
             if let Some(t) = req.params.temperature.or(s.temperature) {

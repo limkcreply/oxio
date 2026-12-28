@@ -180,6 +180,8 @@ pub struct Params {
     /// `chat_template_kwargs.enable_thinking`). Runtime-toggled from the UI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 /// Tool description advertised to the model.
